@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Calm Energy base brand colors -->
+    <!-- Calm Energy base brand colors used by manifest themes and launcher drawables -->
     <color name="uplift_brand_900">#FF173B2D</color>
-    <color name="uplift_brand_700">#FF2D6A4F</color>
     <color name="uplift_accent_500">#FFB8D96B</color>
     <color name="uplift_light_bg">#FFF7F8F4</color>
     <color name="uplift_dark_bg">#FF101914</color>

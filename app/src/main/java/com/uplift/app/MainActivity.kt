@@ -5,7 +5,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
-import com.uplift.app.core.designsystem.UpliftTheme
+import com.uplift.app.core.designsystem.theme.UpliftTheme
 import dagger.hilt.android.AndroidEntryPoint
 
 /**

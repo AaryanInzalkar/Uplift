@@ -6,6 +6,6 @@
     android:viewportHeight="108">
     <!-- Minimal placeholder upward-growth mark until final brand assets are approved -->
     <path
-        android:fillColor="#B8D96B"
+        android:fillColor="@color/uplift_accent_500"
         android:pathData="M54,30L74,56H62V76H46V56H34L54,30Z" />
 </vector>

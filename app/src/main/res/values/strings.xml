@@ -6,4 +6,46 @@
     <string name="nav_tasks">Tasks</string>
     <string name="nav_activity">Activity</string>
     <string name="nav_profile">Profile</string>
+
+    <!-- Accessibility content descriptions -->
+    <string name="cd_inbox">Inbox</string>
+    <plurals name="cd_inbox_unread">
+        <item quantity="one">Inbox, %1$d unread</item>
+        <item quantity="other">Inbox, %1$d unread</item>
+    </plurals>
+    <string name="cd_navigate_back">Navigate back</string>
+    <string name="cd_more_options">More options</string>
+    <string name="cd_show_password">Show password</string>
+    <string name="cd_hide_password">Hide password</string>
+    <string name="cd_loading">Loading</string>
+    <string name="cd_play">Play</string>
+    <string name="cd_pause">Pause</string>
+    <string name="cd_mute">Mute audio</string>
+    <string name="cd_unmute">Unmute audio</string>
+    <string name="cd_replay">Replay</string>
+    <plurals name="cd_avatar_group_more">
+        <item quantity="one">%1$d more member</item>
+        <item quantity="other">%1$d more members</item>
+    </plurals>
+    <string name="label_optional">Optional</string>
+    <string name="label_required">Required</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="permission_granted">Enabled</string>
+    <string name="permission_needs_setup">Needs setup</string>
+    <string name="permission_unavailable">Unavailable</string>
+    <string name="celebration_media_unavailable">Celebration media unavailable</string>
+
+    <!-- Stage 2 placeholder copy (zero fake metrics) -->
+    <string name="stage2_inbox_notice">Inbox will be connected in a later stage.</string>
+    <string name="placeholder_home_title">Your day starts here</string>
+    <string name="placeholder_home_message">Alarms, daily tasks, and Circle updates will appear here once features are connected.</string>
+    <string name="placeholder_circles_title">No Circles yet</string>
+    <string name="placeholder_circles_message">Progress feels better together. Circle creation and invitations arrive in Stage 4.</string>
+    <string name="placeholder_tasks_title">Nothing on your list yet</string>
+    <string name="placeholder_tasks_message">Personal tasks and shared task lists will appear here once connected.</string>
+    <string name="placeholder_activity_title">Your progress starts with one small win</string>
+    <string name="placeholder_activity_message">XP, streaks, achievements, and Circle leaderboards will appear here once connected.</string>
+    <string name="placeholder_profile_title">Profile and settings</string>
+    <string name="placeholder_profile_message">Account settings, Sleep Shield, trusted contacts, and celebration preferences will appear here.</string>
 </resources>
