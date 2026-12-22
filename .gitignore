@@ -1,0 +1,56 @@
+# Android / Gradle / Kotlin
+*.iml
+.gradle/
+/local.properties
+/.idea/caches
+/.idea/libraries
+/.idea/modules.xml
+/.idea/workspace.xml
+/.idea/navEditor.xml
+/.idea/assetWizardSettings.xml
+/.idea/shelf/
+/.idea/deploymentTargetSelector.xml
+/.idea/deploymentTargetDropDown.xml
+.DS_Store
+Thumbs.db
+Desktop.ini
+/build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.hprof
+*.log
+
+# Build artifacts & signing credentials (NEVER commit secrets)
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.jks
+*.keystore
+keystore.properties
+signing.properties
+
+# Firebase / Supabase / Environment secrets
+google-services.json
+GoogleService-Info.plist
+.env
+.env.*
+!.env.example
+supabase/.temp/
+supabase/.branches/
+supabase/.env*
+
+# Coverage & reports
+*.exec
+jacoco/
+lint-results*.html
+lint-results*.xml
+
+# Editor & temp files
+*.swp
+*.swo
+*~
+.vscode/
