@@ -1,0 +1,98 @@
+package com.uplift.app.data.remote.dto
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+@Serializable
+data class ProfileDto(
+    val id: String,
+    val username: String,
+    @SerialName("display_name")
+    val displayName: String,
+    val bio: String? = null,
+    @SerialName("avatar_path")
+    val avatarPath: String? = null,
+    @SerialName("onboarding_completed_at")
+    val onboardingCompletedAt: String? = null,
+)
+
+@Serializable
+data class UpdateProfileDto(
+    val username: String,
+    @SerialName("display_name")
+    val displayName: String,
+    val bio: String? = null,
+    @SerialName("onboarding_completed_at")
+    val onboardingCompletedAt: String? = null,
+)
+
+@Serializable
+data class MarkOnboardingCompleteDto(
+    @SerialName("onboarding_completed_at")
+    val onboardingCompletedAt: String,
+)
+
+@Serializable
+data class UpdateUserSettingsDto(
+    @SerialName("timezone_id")
+    val timezoneId: String,
+    val locale: String,
+)
+
+@Serializable
+data class CheckUsernameRequestDto(
+    val username: String,
+)
+
+@Serializable
+data class CheckUsernameResponseDto(
+    val available: Boolean,
+    val normalized: String,
+)
+
+@Serializable
+data class UploadAvatarResponseDto(
+    @SerialName("avatar_path")
+    val avatarPath: String? = null,
+    @SerialName("signed_url")
+    val signedUrl: String? = null,
+)
+
+@Serializable
+data class RegisterDeviceRequestDto(
+    val action: String = "register",
+    val platform: String = "android",
+    @SerialName("fcm_token")
+    val fcmToken: String,
+    @SerialName("device_name")
+    val deviceName: String? = null,
+    @SerialName("app_version")
+    val appVersion: String? = null,
+    @SerialName("os_version")
+    val osVersion: String? = null,
+    @SerialName("is_primary_alarm_device")
+    val isPrimaryAlarmDevice: Boolean? = null,
+    @SerialName("notifications_enabled")
+    val notificationsEnabled: Boolean = true,
+    @SerialName("exact_alarm_available")
+    val exactAlarmAvailable: Boolean = false,
+)
+
+@Serializable
+data class RevokeDeviceRequestDto(
+    val action: String = "revoke",
+    @SerialName("fcm_token")
+    val fcmToken: String? = null,
+    @SerialName("device_id")
+    val deviceId: String? = null,
+)
+
+@Serializable
+data class RegisterDeviceResponseDto(
+    @SerialName("device_id")
+    val deviceId: String,
+    @SerialName("is_primary_alarm_device")
+    val isPrimaryAlarmDevice: Boolean,
+    @SerialName("updated_at")
+    val updatedAt: String,
+)

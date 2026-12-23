@@ -34,7 +34,7 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        // Empty placeholders until Stage 3 Supabase project is created.
+        // Local dev uses untracked local.properties (http://10.0.2.2:54321 + local anon key).
         buildConfigField("String", "SUPABASE_URL", "\"${localProp("SUPABASE_URL")}\"")
         buildConfigField(
             "String",
@@ -71,6 +71,10 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    sourceSets {
+        getByName("androidTest").assets.srcDir("$projectDir/schemas")
     }
 
     packaging {
@@ -124,6 +128,21 @@ dependencies {
     // KotlinX
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
+
+    // Supabase SDK (Option A: 3.1.4) + Ktor 3.1.2 OkHttp
+    implementation(platform(libs.supabase.bom))
+    implementation(libs.supabase.auth)
+    implementation(libs.supabase.postgrest)
+    implementation(libs.supabase.functions)
+    implementation(libs.supabase.storage)
+    implementation(libs.ktor.client.okhttp)
+
+    // Coil 3
+    implementation(libs.coil.compose)
+    implementation(libs.coil.network.okhttp)
+
+    // Google Tink (Keystore-backed AEAD encryption for session & PKCE storage)
+    implementation(libs.tink.android)
 
     // Unit testing
     testImplementation(libs.junit)

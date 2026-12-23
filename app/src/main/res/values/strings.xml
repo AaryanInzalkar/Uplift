@@ -48,4 +48,121 @@
     <string name="placeholder_activity_message">XP, streaks, achievements, and Circle leaderboards will appear here once connected.</string>
     <string name="placeholder_profile_title">Profile and settings</string>
     <string name="placeholder_profile_message">Account settings, Sleep Shield, trusted contacts, and celebration preferences will appear here.</string>
+
+    <!-- Stage 3: Auth & Onboarding -->
+    <string name="welcome_tagline">Grow together. Get things done.</string>
+    <string name="welcome_subtitle">Build better routines with people who keep you moving.</string>
+    <string name="welcome_create_account">Create account</string>
+    <string name="welcome_log_in">Log in</string>
+    <string name="welcome_terms">Terms of Service</string>
+    <string name="welcome_privacy">Privacy Policy</string>
+    <string name="welcome_legal_unavailable">Couldn\'t open the link right now.</string>
+
+    <string name="splash_initializing">Preparing Uplift…</string>
+    <string name="splash_cleanup_blocked_title">Finishing account sign-out</string>
+    <string name="splash_cleanup_blocked_message">We paused access to protect your privacy while clearing previous account data. Tap Retry to finish.</string>
+
+    <string name="auth_email_label">Email</string>
+    <string name="auth_email_placeholder">you@example.com</string>
+    <string name="auth_password_label">Password</string>
+    <string name="auth_confirm_password_label">Confirm password</string>
+    <string name="auth_password_policy">Use at least 8 characters.</string>
+    <string name="auth_new_password_label">New password</string>
+    <string name="auth_log_in_title">Welcome back</string>
+    <string name="auth_log_in_subtitle">Log in to continue with your routines and Circles.</string>
+    <string name="auth_forgot_password">Forgot password?</string>
+    <string name="auth_need_account">New to Uplift? Create account</string>
+    <string name="auth_have_account">Already have an account? Log in</string>
+    <string name="auth_resend_verification">Resend verification email</string>
+    <string name="auth_verification_resent">Verification email sent.</string>
+
+    <string name="auth_sign_up_title">Create your account</string>
+    <string name="auth_sign_up_subtitle">Step 1 of 2 — set up your login details.</string>
+    <string name="auth_terms_checkbox">I agree to the Terms of Service and Privacy Policy</string>
+    <string name="auth_terms_required">Please accept the Terms and Privacy Policy to continue.</string>
+    <string name="auth_account_created">Account created. Check your email to verify.</string>
+
+    <string name="auth_forgot_title">Reset your password</string>
+    <string name="auth_forgot_subtitle">Enter your email and we\'ll send you a password reset link.</string>
+    <string name="auth_send_reset_link">Send reset link</string>
+    <string name="auth_reset_sent_message">If an account exists for this email, a reset link has been sent.</string>
+    <string name="auth_back_to_login">Back to log in</string>
+
+    <string name="auth_reset_password_title">Choose a new password</string>
+    <string name="auth_reset_password_subtitle">Enter a new password for your Uplift account.</string>
+    <string name="auth_save_new_password">Update password</string>
+    <string name="auth_password_updated">Password updated.</string>
+
+    <string name="verify_email_title">Verify your email</string>
+    <string name="verify_email_message">We sent a verification link to %1$s. Open it to continue setting up your profile.</string>
+    <string name="verify_email_ive_verified">I\'ve verified</string>
+    <string name="verify_email_resend">Resend email</string>
+    <string name="verify_email_resend_cooldown">Resend in %1$ds</string>
+    <string name="verify_email_change_email">Change email</string>
+    <string name="verify_email_not_yet">We haven\'t confirmed verification yet. Open the link in your email and try again.</string>
+
+    <string name="profile_setup_title">Set up your profile</string>
+    <string name="profile_setup_subtitle">Step 2 of 2 — choose how friends see you inside Circles.</string>
+    <string name="profile_display_name_label">Display name</string>
+    <string name="profile_display_name_placeholder">How should friends call you?</string>
+    <string name="profile_username_label">Username</string>
+    <string name="profile_username_placeholder">your_handle</string>
+    <string name="profile_username_helper">3–30 letters, numbers, or underscores.</string>
+    <string name="profile_username_checking">Checking availability…</string>
+    <string name="profile_username_available">Username is available.</string>
+    <string name="profile_username_taken">That username is already taken.</string>
+    <string name="profile_bio_label">Bio</string>
+    <string name="profile_bio_placeholder">A short note about your goals</string>
+    <string name="profile_choose_photo">Choose photo</string>
+    <string name="profile_change_photo">Change photo</string>
+    <string name="profile_remove_photo">Remove photo</string>
+    <string name="profile_continue">Continue</string>
+    <string name="profile_photo_upload_failed_continue">Couldn\'t upload your photo right now. You can continue and add it later.</string>
+
+    <string name="onboarding_title">How Uplift works</string>
+    <string name="onboarding_subtitle">Accountability that feels supportive and keeps you in control.</string>
+    <string name="onboarding_card_1_title">Wake up together</string>
+    <string name="onboarding_card_1_body">Authorize trusted friends to help wake you up, protected by Sleep Shield limits.</string>
+    <string name="onboarding_card_2_title">Build habits and finish tasks</string>
+    <string name="onboarding_card_2_body">Keep personal tasks private by default and share lists only with people you choose.</string>
+    <string name="onboarding_card_3_title">Make progress with your Circle</string>
+    <string name="onboarding_card_3_body">Celebrate confirmed wake-ups and climb private Circle leaderboards together.</string>
+    <string name="onboarding_get_started">Get started</string>
+    <string name="onboarding_skip">Skip for now</string>
+
+    <string name="checklist_title">Quick setup checklist</string>
+    <string name="checklist_subtitle">No permissions are requested now — each feature asks only when you use it.</string>
+    <string name="checklist_circle_title">Create or join a Circle</string>
+    <string name="checklist_circle_status">Available in Stage 4</string>
+    <string name="checklist_alarm_title">Set up your first personal alarm</string>
+    <string name="checklist_alarm_status">Available in Stage 5</string>
+    <string name="checklist_notifications_title">Configure notification preferences</string>
+    <string name="checklist_notifications_status">Available in Stage 5</string>
+    <string name="checklist_remote_alarm_title">Configure remote alarm permissions</string>
+    <string name="checklist_remote_alarm_status">Optional · Available in Stage 6</string>
+    <string name="checklist_celebration_title">Choose wake-up celebration</string>
+    <string name="checklist_celebration_status">Optional · Available in Stage 7</string>
+    <string name="checklist_finish">Finish setup</string>
+    <string name="checklist_later">Do this later</string>
+
+    <!-- Stage 3: Profile & Edit Profile -->
+    <string name="profile_progress_title">Progress summary</string>
+    <string name="profile_progress_empty">XP, streaks, and achievements will appear here once activity tracking is connected.</string>
+    <string name="profile_xp_label">Personal XP</string>
+    <string name="profile_streak_label">Current streak</string>
+    <string name="profile_edit_action">Edit profile</string>
+    <string name="profile_change_password_action">Change password</string>
+    <string name="profile_sign_out_action">Sign out</string>
+    <string name="profile_sign_out_title">Sign out of Uplift?</string>
+    <string name="profile_sign_out_message">We will clear your saved session and cached profile data from this device.</string>
+    <string name="profile_sign_out_confirm">Sign out</string>
+    <string name="profile_settings_soon">Alarm, Sleep Shield, privacy, and celebration settings arrive in upcoming stages.</string>
+
+    <string name="edit_profile_title">Edit profile</string>
+    <string name="edit_profile_save">Save changes</string>
+    <string name="edit_profile_saved">Profile updated.</string>
+    <string name="discard_changes_title">Discard changes?</string>
+    <string name="discard_changes_message">Your unsaved profile edits will be lost.</string>
+    <string name="discard_changes_keep">Keep editing</string>
+    <string name="discard_changes_confirm">Discard</string>
 </resources>

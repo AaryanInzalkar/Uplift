@@ -1,0 +1,102 @@
+package com.uplift.app.core.network
+
+import com.uplift.app.domain.model.AppError
+import io.github.jan.supabase.auth.exception.AuthRestException
+import io.github.jan.supabase.exceptions.HttpRequestException
+import io.github.jan.supabase.exceptions.RestException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+
+/**
+ * Translates network, Supabase Auth, PostgREST, and Edge Function errors into safe
+ * [AppError] instances without ever exposing SQL errors, stack traces, or tokens.
+ */
+object ApiErrorMapper {
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    fun map(throwable: Throwable): AppError {
+        if (throwable is IllegalStateException && throwable.message == NOT_CONFIGURED_MESSAGE) {
+            return AppError.NotConfigured
+        }
+
+        return when (throwable) {
+            is TimeoutCancellationException, is SocketTimeoutException -> AppError.Timeout
+            is UnknownHostException -> AppError.NetworkUnavailable
+            is AuthRestException -> mapAuthError(throwable)
+            is HttpRequestException -> AppError.NetworkUnavailable
+            is RestException -> mapRestError(throwable)
+            is IOException -> AppError.NetworkUnavailable
+            else -> AppError.Unknown()
+        }
+    }
+
+    fun mapEdgeErrorBody(statusCode: Int, rawBody: String?): AppError {
+        val code = rawBody?.let(::extractErrorCode)
+        return when (code) {
+            "UNAUTHORIZED" -> AppError.Unauthorized
+            "RATE_LIMITED" -> AppError.RateLimited
+            "INVALID_USERNAME" -> AppError.InvalidUsername
+            "INVALID_IMAGE_FORMAT" -> AppError.InvalidImageFormat
+            "FILE_TOO_LARGE" -> AppError.FileTooLarge
+            else -> when (statusCode) {
+                401 -> AppError.Unauthorized
+                413 -> AppError.FileTooLarge
+                429 -> AppError.RateLimited
+                else -> AppError.Unknown()
+            }
+        }
+    }
+
+    private fun mapAuthError(error: AuthRestException): AppError {
+        val msg = error.errorDescription.lowercase()
+        val code = error.errorCode?.name?.lowercase().orEmpty()
+        return when {
+            error.statusCode == 429 || "rate limit" in msg || "too many" in msg ->
+                AppError.RateLimited
+            "email not confirmed" in msg || "email_not_confirmed" in code ->
+                AppError.EmailNotVerified
+            "invalid login credentials" in msg || "invalid_credentials" in code ->
+                AppError.InvalidCredentials
+            "already registered" in msg || "already exists" in msg || "user_already_exists" in code ->
+                AppError.EmailAlreadyInUse
+            "weak password" in msg || "password" in msg && "characters" in msg ->
+                AppError.WeakPassword
+            "jwt expired" in msg || "refresh_token_not_found" in code || "session_not_found" in code ->
+                AppError.SessionExpired
+            "invalid" in msg && ("code" in msg || "verifier" in msg || "expired" in msg) ->
+                AppError.DeepLinkInvalidOrExpired
+            else -> AppError.Unknown()
+        }
+    }
+
+    private fun mapRestError(error: RestException): AppError {
+        val code = extractErrorCode(error.description)
+        val raw = (error.message.orEmpty() + " " + error.description.orEmpty()).lowercase()
+        return when {
+            code == "UNAUTHORIZED" || error.statusCode == 401 -> AppError.Unauthorized
+            code == "RATE_LIMITED" || error.statusCode == 429 -> AppError.RateLimited
+            code == "INVALID_USERNAME" -> AppError.InvalidUsername
+            code == "INVALID_IMAGE_FORMAT" -> AppError.InvalidImageFormat
+            code == "FILE_TOO_LARGE" || error.statusCode == 413 -> AppError.FileTooLarge
+            "23505" in raw && "username" in raw -> AppError.UsernameTaken
+            "profiles_username_lower_unique" in raw -> AppError.UsernameTaken
+            else -> AppError.Unknown()
+        }
+    }
+
+    private fun extractErrorCode(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        return runCatching {
+            val root = json.parseToJsonElement(raw).jsonObject
+            root["error"]?.jsonObject?.get("code")?.jsonPrimitive?.content
+        }.getOrNull()
+    }
+
+    const val NOT_CONFIGURED_MESSAGE = "SUPABASE_NOT_CONFIGURED"
+}

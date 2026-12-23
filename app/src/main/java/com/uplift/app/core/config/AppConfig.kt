@@ -52,7 +52,48 @@ data class AppConfig(
 
     /** Feature toggle: basic text-only comments on shared tasks (attachments deferred). Server: `task_comments`. */
     val sharedTaskTextCommentsEnabled: Boolean = true,
+
+    // --- Stage 3: Auth, Profile & Avatar Validation Limits ---
+
+    /** Minimum password length. Server: `supabase/config.toml` (`minimum_password_length = 8`). */
+    val minPasswordLength: Int = 8,
+
+    /** Minimum username length. Server: `profiles_username_format_chk` & `check-username`. */
+    val minUsernameLength: Int = 3,
+
+    /** Maximum username length. Server: `profiles_username_format_chk` & `check-username`. */
+    val maxUsernameLength: Int = 30,
+
+    /** Maximum display name length. Server: `profiles_display_name_length_chk`. */
+    val maxDisplayNameLength: Int = 60,
+
+    /** Maximum profile bio length. Server: `profiles_bio_length_chk`. */
+    val maxBioLength: Int = 160,
+
+    /** Maximum avatar image upload size (bytes). Server: `profile-avatars` bucket & `upload-avatar` (5 MB). */
+    val maxAvatarUploadBytes: Long = 5L * 1024L * 1024L,
+
+    /** Allowed avatar MIME types. Server: `profile-avatars` bucket & magic-byte validator. */
+    val allowedAvatarMimeTypes: Set<String> = setOf("image/jpeg", "image/png", "image/webp"),
+
+    /** Deep-link scheme for PKCE email verification & password recovery. */
+    val authRedirectScheme: String = "uplift",
+
+    /** Deep-link host for PKCE email verification & password recovery. */
+    val authRedirectHost: String = "auth-callback",
+
+    /** Cooldown between resend-verification requests (seconds). */
+    val verificationResendCooldownSeconds: Int = 60,
+
+    /** Public Terms of Service URL placeholder (HTTPS). */
+    val termsOfServiceUrl: String = "https://uplift.app/terms",
+
+    /** Public Privacy Policy URL placeholder (HTTPS). */
+    val privacyPolicyUrl: String = "https://uplift.app/privacy",
 ) {
+    val authRedirectBaseUrl: String
+        get() = "$authRedirectScheme://$authRedirectHost"
+
     init {
         require(defaultMaxIncomingRemoteAlarmsPerDay >= 0)
         require(defaultMinRemoteAlarmIntervalMinutes >= 0)
@@ -66,5 +107,12 @@ data class AppConfig(
         require(wakeUpConfirmationWindowMinutes > 0)
         require(maxCelebrationMediaUploadBytes > 0)
         require(maxCelebrationVideoDurationSeconds > 0)
+        require(minPasswordLength >= 8)
+        require(minUsernameLength in 1..maxUsernameLength)
+        require(maxDisplayNameLength > 0)
+        require(maxBioLength >= 0)
+        require(maxAvatarUploadBytes > 0)
+        require(allowedAvatarMimeTypes.isNotEmpty())
+        require(verificationResendCooldownSeconds > 0)
     }
 }

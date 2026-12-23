@@ -7,15 +7,21 @@ import androidx.datastore.preferences.preferencesDataStore
 import androidx.room.Room
 import com.uplift.app.data.local.db.AppMetadataDao
 import com.uplift.app.data.local.db.UpliftDatabase
+import com.uplift.app.data.local.db.dao.CachedProfileDao
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
+import javax.inject.Named
 import javax.inject.Singleton
 
 private val Context.upliftDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "uplift_preferences",
+)
+
+private val Context.upliftSecureAuthDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "uplift_secure_auth",
 )
 
 @Module
@@ -30,15 +36,28 @@ object DatabaseModule {
         context,
         UpliftDatabase::class.java,
         UpliftDatabase.DATABASE_NAME,
-    ).build()
+    )
+        .addMigrations(UpliftDatabase.MIGRATION_1_2)
+        .build()
 
     @Provides
     fun provideAppMetadataDao(database: UpliftDatabase): AppMetadataDao =
         database.appMetadataDao()
 
     @Provides
+    fun provideCachedProfileDao(database: UpliftDatabase): CachedProfileDao =
+        database.cachedProfileDao()
+
+    @Provides
     @Singleton
     fun provideDataStore(
         @ApplicationContext context: Context,
     ): DataStore<Preferences> = context.upliftDataStore
+
+    @Provides
+    @Singleton
+    @Named("secureAuthDataStore")
+    fun provideSecureAuthDataStore(
+        @ApplicationContext context: Context,
+    ): DataStore<Preferences> = context.upliftSecureAuthDataStore
 }

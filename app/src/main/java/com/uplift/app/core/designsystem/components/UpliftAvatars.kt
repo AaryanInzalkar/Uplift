@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
@@ -12,13 +13,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.pluralStringResource
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import coil3.compose.AsyncImage
 import com.uplift.app.R
 import com.uplift.app.core.designsystem.theme.UpliftTheme
 
@@ -56,6 +58,7 @@ fun UpliftAvatar(
     modifier: Modifier = Modifier,
     size: UpliftAvatarSize = UpliftAvatarSize.Medium,
     contentDescription: String? = name.ifBlank { null },
+    imageModel: Any? = null,
 ) {
     val initials = extractInitials(name)
     val labelStyle = when (size) {
@@ -81,6 +84,14 @@ fun UpliftAvatar(
     ) {
         Box(contentAlignment = Alignment.Center) {
             Text(text = initials, style = labelStyle)
+            if (imageModel != null) {
+                AsyncImage(
+                    model = imageModel,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
     }
 }

@@ -15,6 +15,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -26,12 +27,13 @@ import com.uplift.app.core.designsystem.theme.UpliftTheme
 @Composable
 fun UpliftCard(
     modifier: Modifier = Modifier,
+    containerColor: Color = UpliftTheme.colors.surface,
     onClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val shape = RoundedCornerShape(UpliftTheme.radius.md)
     val colors = CardDefaults.cardColors(
-        containerColor = UpliftTheme.colors.surface,
+        containerColor = containerColor,
         contentColor = UpliftTheme.colors.textPrimary,
     )
     val border = BorderStroke(1.dp, UpliftTheme.colors.border)

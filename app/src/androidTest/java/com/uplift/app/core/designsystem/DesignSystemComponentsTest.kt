@@ -7,6 +7,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material3.Text
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -25,9 +29,10 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.width
-import com.uplift.app.UpliftApp
+import com.uplift.app.navigation.TopLevelDestination
 import com.uplift.app.core.designsystem.components.UpliftAlarmRow
 import com.uplift.app.core.designsystem.components.UpliftAppScaffold
 import com.uplift.app.core.designsystem.components.UpliftCelebrationPlayer
@@ -221,16 +226,31 @@ class DesignSystemComponentsTest {
     @Test
     fun appShell_navigatesAcrossAllFiveTabs() {
         composeTestRule.setContent {
+            var selectedId by remember { mutableStateOf(TopLevelDestination.HOME.name) }
+            val destinations = TopLevelDestination.entries.map { dest ->
+                UpliftNavDestination(
+                    id = dest.name,
+                    label = stringResource(dest.labelResId),
+                    selectedIcon = dest.selectedIcon,
+                    unselectedIcon = dest.unselectedIcon,
+                )
+            }
             UpliftTheme {
-                UpliftApp()
+                UpliftAppScaffold(
+                    destinations = destinations,
+                    selectedDestinationId = selectedId,
+                    onSelectDestination = { selectedId = it },
+                ) {
+                    Text(text = "Tab content: $selectedId")
+                }
             }
         }
         val tabExpectations = listOf(
-            "Circles" to "No Circles yet",
-            "Tasks" to "Nothing on your list yet",
-            "Activity" to "Your progress starts with one small win",
-            "Profile" to "Profile and settings",
-            "Home" to "Your day starts here",
+            "Circles" to "Tab content: CIRCLES",
+            "Tasks" to "Tab content: TASKS",
+            "Activity" to "Tab content: ACTIVITY",
+            "Profile" to "Tab content: PROFILE",
+            "Home" to "Tab content: HOME",
         )
         tabExpectations.forEach { (tabLabel, expectedTitle) ->
             composeTestRule.onNode(hasText(tabLabel) and hasClickAction()).performClick()

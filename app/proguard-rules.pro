@@ -1,6 +1,23 @@
-# Uplift R8 / ProGuard rules
-# Add keep rules carefully for Kotlinx Serialization DTOs, Room, and Supabase SDK in Stage 3+.
-# Never disable obfuscation globally for release builds.
+# Uplift ProGuard / R8 keep rules
 
--keepattributes *Annotation*
--keepattributes SourceFile,LineNumberTable
+# Kotlinx Serialization DTOs & Supabase Auth UserSession
+-keepattributes *Annotation*, InnerClasses
+-dontnote kotlinx.serialization.AnnotationsKt
+-keepclassmembers class kotlinx.serialization.json.** {
+    *** Companion;
+}
+-keepclasseswithmembers class kotlinx.serialization.json.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keep,includedescriptorclasses class com.uplift.app.data.remote.dto.**$$serializer { *; }
+-keepclassmembers class com.uplift.app.data.remote.dto.** {
+    *** Companion;
+}
+
+# Ktor OkHttp / SLF4J optional bindings
+-dontwarn org.slf4j.**
+-dontwarn io.ktor.**
+
+# Google Tink (Android Keystore)
+-dontwarn com.google.errorprone.annotations.**
+-dontwarn javax.annotation.**

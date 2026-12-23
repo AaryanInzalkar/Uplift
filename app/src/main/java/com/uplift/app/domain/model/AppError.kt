@@ -1,0 +1,25 @@
+package com.uplift.app.domain.model
+
+/**
+ * Safe, user-presentable error categories mapped from network, auth, database,
+ * and Edge Function failures. Never carries raw SQL, stack traces, or tokens.
+ */
+sealed interface AppError {
+    data object NotConfigured : AppError
+    data object NetworkUnavailable : AppError
+    data object Timeout : AppError
+    data object InvalidCredentials : AppError
+    data object EmailNotVerified : AppError
+    data object EmailAlreadyInUse : AppError
+    data object WeakPassword : AppError
+    data object UsernameTaken : AppError
+    data object InvalidUsername : AppError
+    data object InvalidImageFormat : AppError
+    data object FileTooLarge : AppError
+    data object RateLimited : AppError
+    data object SessionExpired : AppError
+    data object Unauthorized : AppError
+    data object DeepLinkInvalidOrExpired : AppError
+    data class Validation(val message: String) : AppError
+    data class Unknown(val message: String = "Something went wrong. Please try again.") : AppError
+}
