@@ -11,6 +11,7 @@ import com.uplift.app.data.remote.dto.RevokeDeviceRequestDto
 import com.uplift.app.domain.model.AppError
 import com.uplift.app.domain.model.AppResult
 import com.uplift.app.domain.repository.DeviceRepository
+import com.uplift.app.platform.alarm.AlarmPermissionChecker
 import io.github.jan.supabase.functions.functions
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.isSuccess
@@ -22,6 +23,7 @@ import javax.inject.Singleton
 class DeviceRepositoryImpl @Inject constructor(
     private val clientProvider: SupabaseClientProvider,
     private val fcmTokenProvider: FcmTokenProvider,
+    private val alarmPermissionChecker: AlarmPermissionChecker,
 ) : DeviceRepository {
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -38,8 +40,8 @@ class DeviceRepositoryImpl @Inject constructor(
                     deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
                     appVersion = BuildConfig.VERSION_NAME,
                     osVersion = Build.VERSION.RELEASE,
-                    notificationsEnabled = false, // Stage 5 wires OS notification status
-                    exactAlarmAvailable = false, // Stage 5 wires SCHEDULE_EXACT_ALARM status
+                    notificationsEnabled = alarmPermissionChecker.areNotificationsEnabled(),
+                    exactAlarmAvailable = alarmPermissionChecker.canScheduleExactAlarms(),
                 ),
             )
             if (!response.status.isSuccess()) {

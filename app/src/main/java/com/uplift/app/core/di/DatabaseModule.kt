@@ -9,6 +9,7 @@ import com.uplift.app.data.local.db.AppMetadataDao
 import com.uplift.app.data.local.db.UpliftDatabase
 import com.uplift.app.data.local.db.dao.CachedCircleDao
 import com.uplift.app.data.local.db.dao.CachedProfileDao
+import com.uplift.app.data.local.db.dao.LocalAlarmDao
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -41,6 +42,7 @@ object DatabaseModule {
         .addMigrations(
             UpliftDatabase.MIGRATION_1_2,
             UpliftDatabase.MIGRATION_2_3,
+            UpliftDatabase.MIGRATION_3_4,
         )
         .build()
 
@@ -55,6 +57,10 @@ object DatabaseModule {
     @Provides
     fun provideCachedCircleDao(database: UpliftDatabase): CachedCircleDao =
         database.cachedCircleDao()
+
+    @Provides
+    fun provideLocalAlarmDao(database: UpliftDatabase): LocalAlarmDao =
+        database.localAlarmDao()
 
     @Provides
     @Singleton

@@ -650,8 +650,9 @@ flowchart TD
 - Repeat: Never, Every day, Selected days.
 - Time zone (normally inferred; display when needed).
 - Wake-up confirmation: Maths challenge / Confirm button.
+- Snooze: Off / On (default duration `10` min; presets `5 / 10 / 15` min; max `3` snoozes per wake cycle). Distinct from Follow-Up alarm.
 - Follow-up alarm: Off / On.
-- Follow-up delay selector if enabled.
+- Follow-up delay selector if enabled (default `10` min; presets `5 / 10 / 15 / 30` min).
 - Sound/vibration options only if included in the implemented alarm design; do not invent a large sound catalogue in the first build.
 
 ### Actions
@@ -664,10 +665,10 @@ flowchart TD
 1. Validate time/date and recurrence.
 2. Check whether notification and exact-alarm capabilities are available.
 3. If required permission is missing, explain it and offer **Open settings** and **Not now**.
-4. If the user proceeds without capability, do not show a success state that implies exact scheduling.
-5. Schedule using AlarmManager.
+4. If required permission is missing, explain it and offer **Open settings**, **Save with approximate timing** (only when exact-alarm access is off — explicitly consented and badged *Approximate timing*, never *Scheduled*), or **Cancel**.
+5. Schedule using AlarmManager (`setAlarmClock` when exact access is granted; `setAndAllowWhileIdle` only for consented approximate fallback).
 6. Persist alarm locally.
-7. Save/sync the record.
+7. Save/sync the record (local-only in Stage 5).
 8. Show success only after local scheduling succeeds.
 
 ### Success
@@ -868,19 +869,22 @@ Choose a recipient who has explicitly authorised the current user to schedule re
 - Alarm label.
 - Sender name for remote alarms, if appropriate.
 - Clear **I'm awake** / **Confirm wake-up** action.
+- Clear **Snooze** action (only while enabled and `snooze_count < max_snooze_count`; hidden or disabled once exhausted).
 - Clear **Stop alarm** action.
 - No distracting navigation or unrelated content.
 
 ### Actions
 - **Confirm wake-up:** If maths challenge is enabled, open Wake-Up Challenge. If disabled, confirm directly and stop ringing.
-- **Stop alarm:** Stop ringing immediately and mark as dismissed/unconfirmed unless already confirmed.
+- **Snooze:** Stop ringing immediately, cancel the persisted auto-silence timeout, mark the current occurrence `SNOOZED`, increment `snooze_count`, and schedule a separate snooze slot. Snooze does **not** arm Follow-Up.
+- **Stop alarm:** Stop ringing immediately and mark as dismissed/unconfirmed unless already confirmed. Opens the 15-minute wake-up confirmation window and arms Follow-Up if enabled.
 - Volume keys: Follow Android alarm audio policy; must not accidentally mark confirmation.
 
 ### State rules
-- Ringing remains active until the user confirms, stops, or an explicitly configured alarm timeout policy applies.
+- Ringing uses a **separately scheduled, persisted auto-silence timeout** (`AlarmManager` `ACTION_RING_TIMEOUT` + Room `auto_silence_at_epoch_ms`, default `15` min) rather than an in-memory timer alone. Auto-silence marks the occurrence `UNCONFIRMED`, **closes that occurrence's confirmation window immediately**, and arms a separate Follow-Up occurrence if enabled.
 - Stopping the alarm must always be possible without solving maths.
 - Do not award wake-up XP merely for stopping the alarm.
-- A valid confirmation stops ringing and cancels any pending follow-up alarm.
+- A valid confirmation stops ringing and cancels any pending snooze or follow-up alarm.
+- **Degraded fallback:** When full-screen intent is denied or foreground service startup is blocked, post an audible high-priority notification on `uplift_alarm_fallback_audible` with `Notification.FLAG_INSISTENT` and **Stop alarm** / **Snooze** actions. Because Android stops `FLAG_INSISTENT` repeating audio once the notification is cancelled or its notification window/shade is opened, opening the ringing screen immediately promotes audio to the foreground service (with in-activity playback backup).
 
 ### Failure handling
 - If confirmation cannot reach the backend, save the confirmation locally and retry sync; show the user that sync is pending.
@@ -901,6 +905,7 @@ Choose a recipient who has explicitly authorised the current user to schedule re
 - **Stop alarm** remains accessible.
 
 ### Behaviour
+- Reduce ringing audio volume to approximately **35%** while the user enters the maths answer; restore full volume immediately if the user navigates back/abandons without solving.
 - Generate/select a simple arithmetic challenge.
 - Validate answer locally for immediate feedback; persist successful confirmation and sync with backend.
 - Wrong answer: show “Not quite. Try again.” and generate another question or allow retry according to the challenge implementation.
@@ -934,7 +939,8 @@ User chose Stop alarm without completing the confirmation action, or the alarm e
 ### Content
 - “Alarm stopped.”
 - “Wake-up wasn't confirmed.”
-- Whether a configured follow-up alarm remains scheduled.
+- Remaining 15-minute confirmation window countdown (omitted if the occurrence was auto-silenced, since auto-silence closes that occurrence's confirmation window immediately).
+- Whether a configured follow-up alarm remains scheduled (separate occurrence).
 - Follow-up time if applicable.
 
 ### Actions
@@ -1898,11 +1904,15 @@ Each row opens a dedicated settings screen. Do not put all controls into one exc
 
 ### Controls
 - Default wake-up confirmation: Maths challenge / Confirm button.
+- Default snooze toggle and duration (`5 / 10 / 15` min, default `10` min, max `3` snoozes).
 - Follow-up alarm default: On/Off.
-- Default follow-up delay, if follow-up is enabled.
+- Default follow-up delay (`5 / 10 / 15 / 30` min, default `10` min), if follow-up is enabled.
 - Default alarm sound/vibration options only if implemented.
 - Exact alarm capability status and **Open Android settings** action.
-- Notification permission status and **Open settings** action.
+- Notification permission and alarm channel status and **Open settings** action.
+- Full-screen intent access status (Android 14+) and **Open settings** action.
+- Battery optimization status and user-initiated **Open battery settings** guidance (`ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS`).
+- Honest Android reliability disclosure: post-unlock `BOOT_COMPLETED` restoration (no Direct Boot mirror in Stage 5 — unlock once after reboot so alarms resume), device powered off, force-stop stopping all alarms until relaunch, revoked permissions/disabled channels, `FLAG_INSISTENT` fallback limitations, and Do Not Disturb behavior.
 
 ### Actions
 - Change control: save preference.

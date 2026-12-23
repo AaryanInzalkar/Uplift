@@ -11,6 +11,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 enum class AccountCleanupStage {
     CLEAR_ENCRYPTED_AUTH,
     CLEAR_COIL_CACHES,
+    CANCEL_LOCAL_ALARMS,
     CLEAR_ROOM_DB,
     CLEAR_USER_DATASTORE,
     CLEAR_LOCAL_FILES,

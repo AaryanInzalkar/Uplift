@@ -33,6 +33,12 @@ sealed interface AppError {
     data object CircleLimitReached : AppError
     data object MemberLimitReached : AppError
     data object ActiveInviteLimitReached : AppError
+    // Stage 5: Local Alarms
+    data object AlarmNotFound : AppError
+    data object AlarmLimitReached : AppError
+    data object ExactAlarmPermissionRequired : AppError
+    data object AlarmSchedulingFailed : AppError
+    data object ConfirmationWindowClosed : AppError
     data class Validation(val message: String) : AppError
     data class Unknown(val message: String = "Something went wrong. Please try again.") : AppError
 }

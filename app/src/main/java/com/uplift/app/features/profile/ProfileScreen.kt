@@ -53,6 +53,7 @@ import com.uplift.app.core.designsystem.theme.UpliftTheme
 @Composable
 fun ProfileScreen(
     onEditProfile: () -> Unit = {},
+    onOpenAlarmSettings: () -> Unit = {},
     onSignedOut: () -> Unit = {},
     onShowMessage: (String) -> Unit = {},
     viewModel: ProfileViewModel = hiltViewModel(),
@@ -174,23 +175,12 @@ fun ProfileScreen(
 
                 // Settings & security section
                 UpliftCard {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(UpliftTheme.spacing.space3),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Settings,
-                            contentDescription = null,
-                            tint = UpliftTheme.colors.iconSecondary,
-                        )
-                        Text(
-                            text = stringResource(R.string.profile_settings_soon),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = UpliftTheme.colors.textSecondary,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(UpliftTheme.spacing.space4))
+                    UpliftSecondaryButton(
+                        text = stringResource(R.string.profile_alarm_settings_action),
+                        leadingIcon = Icons.Outlined.Settings,
+                        onClick = onOpenAlarmSettings,
+                    )
+                    Spacer(modifier = Modifier.height(UpliftTheme.spacing.space3))
                     UpliftSecondaryButton(
                         text = stringResource(R.string.profile_change_password_action),
                         leadingIcon = Icons.Outlined.Lock,

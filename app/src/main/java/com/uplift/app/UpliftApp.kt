@@ -25,11 +25,13 @@ import com.uplift.app.core.security.PendingInviteLoadResult
 import com.uplift.app.domain.model.AuthDeepLinkResult
 import com.uplift.app.domain.repository.AuthRepository
 import com.uplift.app.features.auth.toUserMessage
+import com.uplift.app.navigation.AlarmDetailRoute
 import com.uplift.app.navigation.JoinCircleRoute
 import com.uplift.app.navigation.ResetPasswordRoute
 import com.uplift.app.navigation.SplashRoute
 import com.uplift.app.navigation.TopLevelDestination
 import com.uplift.app.navigation.UpliftNavHost
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 /**
@@ -43,6 +45,8 @@ fun UpliftApp(
     circleInviteDeepLinkHandler: CircleInviteDeepLinkHandler? = null,
     pendingInviteStore: EncryptedPendingInviteStore? = null,
     authRepository: AuthRepository? = null,
+    pendingOpenAlarmIdFlow: StateFlow<String?>? = null,
+    onConsumeOpenAlarmId: () -> Unit = {},
     startDestination: Any = SplashRoute,
 ) {
     val navController = rememberNavController()
@@ -58,6 +62,9 @@ fun UpliftApp(
 
     val pendingInviteSignal by (circleInviteDeepLinkHandler?.pendingInviteSignal?.collectAsStateWithLifecycle()
         ?: remember { mutableStateOf(0L) })
+
+    val pendingOpenAlarmId by (pendingOpenAlarmIdFlow?.collectAsStateWithLifecycle()
+        ?: remember { mutableStateOf<String?>(null) })
 
     LaunchedEffect(deepLinkResult) {
         val result = deepLinkResult ?: return@LaunchedEffect
@@ -85,6 +92,15 @@ fun UpliftApp(
     }
 
     val isTopLevelRoute = selectedTopLevel != null
+
+    LaunchedEffect(isTopLevelRoute, pendingOpenAlarmId) {
+        val alarmId = pendingOpenAlarmId ?: return@LaunchedEffect
+        if (!isTopLevelRoute) return@LaunchedEffect
+        onConsumeOpenAlarmId()
+        navController.navigate(AlarmDetailRoute(alarmId)) {
+            launchSingleTop = true
+        }
+    }
 
     // Route process-death-safe pending Circle invite once user reaches an authenticated top-level tab.
     LaunchedEffect(isTopLevelRoute, pendingInviteSignal) {

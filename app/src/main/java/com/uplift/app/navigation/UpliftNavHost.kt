@@ -6,6 +6,10 @@ import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import com.uplift.app.features.activity.ActivityScreen
+import com.uplift.app.features.alarms.AlarmDetailScreen
+import com.uplift.app.features.alarms.AlarmEditorScreen
+import com.uplift.app.features.alarms.AlarmListScreen
+import com.uplift.app.features.alarms.AlarmSettingsScreen
 import com.uplift.app.features.auth.ForgotPasswordScreen
 import com.uplift.app.features.auth.LoginDestination
 import com.uplift.app.features.auth.LoginScreen
@@ -144,12 +148,65 @@ fun UpliftNavHost(
                 onOpenCircles = {
                     clearAndNavigate(CirclesRoute)
                 },
+                onOpenAlarmEditor = { navController.navigate(AlarmEditorRoute()) },
+                onOpenAlarmSettings = { navController.navigate(AlarmSettingsRoute) },
                 onFinish = { clearAndNavigate(HomeRoute) },
             )
         }
 
         // Five approved primary tabs
-        composable<HomeRoute> { HomeScreen() }
+        composable<HomeRoute> {
+            HomeScreen(
+                onOpenAlarmList = { navController.navigate(AlarmListRoute) },
+                onAddAlarm = { navController.navigate(AlarmEditorRoute()) },
+                onOpenAlarmDetail = { id -> navController.navigate(AlarmDetailRoute(id)) },
+                onOpenCircles = { navController.navigate(CirclesRoute) { launchSingleTop = true } },
+            )
+        }
+        composable<AlarmListRoute> {
+            AlarmListScreen(
+                onBack = { navController.popBackStack() },
+                onAddAlarm = { navController.navigate(AlarmEditorRoute()) },
+                onOpenAlarm = { id -> navController.navigate(AlarmDetailRoute(id)) },
+                onOpenSettings = { navController.navigate(AlarmSettingsRoute) },
+                onShowMessage = onShowMessage,
+            )
+        }
+        composable<AlarmEditorRoute> {
+            AlarmEditorScreen(
+                onBack = { navController.popBackStack() },
+                onSaved = { id, approximate ->
+                    onShowMessage(
+                        if (approximate) {
+                            "Alarm saved with approximate timing."
+                        } else {
+                            "Alarm scheduled."
+                        },
+                    )
+                    navController.navigate(AlarmDetailRoute(id)) {
+                        popUpTo(AlarmEditorRoute()) { inclusive = true }
+                    }
+                },
+                onDeleted = {
+                    onShowMessage("Alarm deleted.")
+                    navController.popBackStack()
+                },
+            )
+        }
+        composable<AlarmDetailRoute> {
+            AlarmDetailScreen(
+                onBack = { navController.popBackStack() },
+                onEdit = { id -> navController.navigate(AlarmEditorRoute(alarmId = id)) },
+                onDeleted = {
+                    onShowMessage("Alarm deleted.")
+                    navController.popBackStack()
+                },
+                onShowMessage = onShowMessage,
+            )
+        }
+        composable<AlarmSettingsRoute> {
+            AlarmSettingsScreen(onBack = { navController.popBackStack() })
+        }
         composable<CirclesRoute> {
             CirclesScreen(
                 onCreateCircle = { navController.navigate(CreateCircleRoute) },
@@ -236,6 +293,7 @@ fun UpliftNavHost(
         composable<ProfileRoute> {
             ProfileScreen(
                 onEditProfile = { navController.navigate(EditProfileRoute) },
+                onOpenAlarmSettings = { navController.navigate(AlarmSettingsRoute) },
                 onSignedOut = { clearAndNavigate(WelcomeRoute) },
                 onShowMessage = onShowMessage,
             )

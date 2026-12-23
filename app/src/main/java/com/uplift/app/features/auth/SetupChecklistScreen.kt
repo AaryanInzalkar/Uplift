@@ -50,6 +50,8 @@ fun SetupChecklistScreen(
     onBack: () -> Unit,
     onFinish: () -> Unit,
     onOpenCircles: () -> Unit = {},
+    onOpenAlarmEditor: () -> Unit = {},
+    onOpenAlarmSettings: () -> Unit = {},
     viewModel: SetupChecklistViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -105,12 +107,14 @@ fun SetupChecklistScreen(
                     icon = Icons.Outlined.Alarm,
                     title = stringResource(R.string.checklist_alarm_title),
                     status = stringResource(R.string.checklist_alarm_status),
+                    onClick = onOpenAlarmEditor,
                 )
                 Spacer(modifier = Modifier.height(UpliftTheme.spacing.space3))
                 ChecklistItemCard(
                     icon = Icons.Outlined.Notifications,
                     title = stringResource(R.string.checklist_notifications_title),
                     status = stringResource(R.string.checklist_notifications_status),
+                    onClick = onOpenAlarmSettings,
                 )
                 Spacer(modifier = Modifier.height(UpliftTheme.spacing.space3))
                 ChecklistItemCard(

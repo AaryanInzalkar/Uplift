@@ -137,6 +137,38 @@ data class AppConfig(
 
     /** Custom-scheme path for Circle invite deep links. */
     val circleInvitePath: String = "/join",
+
+    // --- Stage 5: Local Alarm Engine (provisional defaults) ---
+
+    /** Default snooze duration (minutes). */
+    val defaultSnoozeDurationMinutes: Int = 10,
+
+    /** Allowed snooze duration presets (minutes). */
+    val snoozeDurationPresetMinutes: List<Int> = listOf(5, 10, 15),
+
+    /** Maximum consecutive snoozes per wake cycle before Snooze is disabled. */
+    val defaultMaxSnoozeCount: Int = 3,
+
+    /** Default recipient-controlled follow-up delay (minutes). */
+    val defaultFollowUpDelayMinutes: Int = 10,
+
+    /** Allowed follow-up delay presets (minutes). */
+    val followUpDelayPresetMinutes: List<Int> = listOf(5, 10, 15, 30),
+
+    /** Persisted maximum ringing duration before automatic silence (minutes). */
+    val maxAlarmRingDurationMinutes: Int = 15,
+
+    /** Ringing volume ratio while solving the S-028 maths challenge (~35%). */
+    val mathsChallengeVolumeDuckRatio: Float = 0.35f,
+
+    /** Maximum stored local alarms per user account on this device. */
+    val maxLocalAlarmsPerUser: Int = 50,
+
+    /** Maximum optional alarm label length (characters). */
+    val maxAlarmLabelLength: Int = 80,
+
+    /** Grace window (minutes) for treating a slightly past one-shot alarm as due vs. missed after clock/reboot. */
+    val clockJumpGraceWindowMinutes: Int = 2,
 ) {
     val authRedirectBaseUrl: String
         get() = "$authRedirectScheme://$authRedirectHost"
@@ -171,5 +203,15 @@ data class AppConfig(
         require(defaultInviteMaxUses in inviteMaxUsesPresets)
         require(maxCircleImageUploadBytes > 0)
         require(pendingInviteDeepLinkTtlMinutes > 0)
+        require(defaultSnoozeDurationMinutes in snoozeDurationPresetMinutes)
+        require(snoozeDurationPresetMinutes.all { it > 0 })
+        require(defaultMaxSnoozeCount >= 0)
+        require(defaultFollowUpDelayMinutes in followUpDelayPresetMinutes)
+        require(followUpDelayPresetMinutes.all { it > 0 })
+        require(maxAlarmRingDurationMinutes > 0)
+        require(mathsChallengeVolumeDuckRatio in 0.0f..1.0f)
+        require(maxLocalAlarmsPerUser > 0)
+        require(maxAlarmLabelLength > 0)
+        require(clockJumpGraceWindowMinutes >= 0)
     }
 }

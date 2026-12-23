@@ -233,10 +233,12 @@ that complexity.
     unavailable.
 -   Use explicit, non-exported receivers unless an exported component is
     strictly required.
--   Re-register eligible alarms after reboot using a boot receiver.
+-   Re-register eligible alarms after reboot using a post-unlock boot receiver (`BOOT_COMPLETED`; no Direct Boot DE storage mirror in Stage 5).
 -   Reconcile local scheduled alarms with backend state after app launch
     and network recovery.
--   Handle time-zone and system-clock changes.
+-   Handle time-zone, system-clock, package-replaced, and exact-alarm permission changes.
+-   Enforce auto-silence via a separately scheduled, persisted `AlarmManager` timeout (`ACTION_RING_TIMEOUT` + Room `auto_silence_at_epoch_ms`), never solely via an in-memory timer.
+-   Provide a 3-channel alarm notification architecture including an audible `FLAG_INSISTENT` fallback channel (`uplift_alarm_fallback_audible`) when foreground service startup or full-screen presentation is unavailable; note explicitly that `FLAG_INSISTENT` stops repeating once the notification is cancelled or its notification window/shade is opened, so opening the ringing screen immediately promotes audio to foreground playback.
 -   Never assume that a push notification will arrive at the exact alarm
     time.
 -   Do not request broad storage access for celebration media; use the
@@ -887,8 +889,9 @@ Room should store at least:
 -   Associated notification/alarm identifiers.
 -   Last backend sync timestamp.
 
-On reboot, the app should load eligible alarms and re-register them if
-the relevant permissions and Android policies allow it.
+On post-unlock reboot (`BOOT_COMPLETED`), package replacement, timezone change, clock change, or exact-alarm permission change, the app enqueues `AlarmReconciliationWorker` to load eligible alarms and re-register them if permissions and Android policies allow it. No Device-Encrypted Direct Boot mirror is maintained in Stage 5; users are informed to unlock the phone once after reboot so alarms resume.
+
+On logout or account switch, `AccountTransitionBarrier` runs `CANCEL_LOCAL_ALARMS` before wiping Room so active ringing stops, all `AlarmManager` `PendingIntent`s (`PRIMARY`, `SNOOZE`, `FOLLOW_UP`, `RING_TIMEOUT`) are cancelled, and all alarm notifications are cleared.
 
 On app launch or network recovery, reconcile local and backend state.
 Avoid blindly recreating alarms without checking identifiers and status.
@@ -1333,6 +1336,8 @@ The following details must be confirmed during implementation planning:
 10. Production monitoring and crash-reporting provider.
 11. Whether a later iOS version uses native Swift/SwiftUI alarm capabilities or a shared cross-platform layer.
 12. **Circle membership, invitation, Realtime, and deep-link architecture (Stage 4):** RESOLVED — Link/code invitations only (SHA-256 `token_hash`, validated preview with explicit **Accept & Join** / **Decline**, no direct username invites); exact Owner/Admin/Member role matrix; owners with other members must transfer ownership before leaving and sole owners must delete the Circle (future `delete-account` requires explicit resolution); `public.profiles` RLS stays self-only with `get_circle_members_with_profiles` SECURITY DEFINER RPC returning safe co-member fields only; private `circle-images` bucket (`5 MiB`, magic-byte validation via `upload-circle-image`) and Photo Picker included; provisional Circle limits centralized in `AppConfig` and mirrored server-side. Single-owner consistency between `circles.owner_user_id` and `circle_members.role = 'owner'` is enforced at commit by `DEFERRABLE INITIALLY DEFERRED` constraint triggers plus transactional RPCs. Realtime (`realtime-kt 3.1.4` over `ktor-client-okhttp 3.1.2`) is used strictly as untrusted invalidation hints backed by reconnect/foreground reconciliation, Room set-difference purge, and `AccountTransitionBarrier` teardown. Unauthenticated invite deep links (`uplift://circles/join?token=...`) survive process death via a short-lived Tink-encrypted `EncryptedPendingInviteStore` (30-min TTL, distinct AAD, never stored in Room, Navigation args, `SavedStateHandle`, or logs).
+
+13. **Local Alarm Engine (Stage 5):** RESOLVED — Uses `SCHEDULE_EXACT_ALARM` (`setAlarmClock`) with explicitly consented, clearly labelled `setAndAllowWhileIdle` approximate fallback when exact access is denied (never labelled `Scheduled`). Uses post-unlock `BOOT_COMPLETED` restoration (no Direct Boot DE mirror in Stage 5). Supports distinct **Snooze** (`5/10/15` min default `10`, max `3`) and **Follow-Up** (`5/10/15/30` min default `10`) lifecycles on separate `PendingIntent` slots. Reduces ringing volume to ~35% during the S-028 maths challenge and restores 100% if abandoned; **Stop alarm** is always immediately available. Uses a separately scheduled, persisted `AlarmManager` auto-silence timeout (`15` min) that closes the original occurrence's confirmation window immediately while allowing any configured Follow-Up to open a fresh occurrence. Uses 3 notification channels (`uplift_alarm_ringing`, `uplift_alarm_fallback_audible` with `USAGE_ALARM` + `FLAG_INSISTENT`, and `uplift_alarm_status`), accounting for `FLAG_INSISTENT`'s documented stop-on-open behavior by promoting to foreground audio on activity launch and communicating notification, channel, and DND limitations transparently.
 
 These decisions should be resolved before the relevant feature is
 implemented, not guessed in production code.

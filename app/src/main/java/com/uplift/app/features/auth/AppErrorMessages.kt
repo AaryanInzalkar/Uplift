@@ -61,6 +61,16 @@ fun AppError.toUserMessage(): String = when (this) {
         "This Circle is currently full."
     AppError.ActiveInviteLimitReached ->
         "This Circle already has the maximum number of active invites. Revoke one first."
+    AppError.AlarmNotFound ->
+        "This alarm is no longer available."
+    AppError.AlarmLimitReached ->
+        "You've reached the maximum number of local alarms on this device."
+    AppError.ExactAlarmPermissionRequired ->
+        "Exact alarm access is turned off. Open Settings to allow exact timing, or choose approximate timing."
+    AppError.AlarmSchedulingFailed ->
+        "Couldn't schedule this alarm on your device. Please try again."
+    AppError.ConfirmationWindowClosed ->
+        "The confirmation window for this alarm has closed."
     is AppError.Validation -> message
     is AppError.Unknown -> message
 }

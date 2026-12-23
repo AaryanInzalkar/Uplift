@@ -23,6 +23,16 @@ class AppConfigTest {
         assertEquals(15L * 1024L * 1024L, config.maxCelebrationMediaUploadBytes)
         assertEquals(15, config.maxCelebrationVideoDurationSeconds)
         assertTrue(config.sharedTaskTextCommentsEnabled)
+        assertEquals(10, config.defaultSnoozeDurationMinutes)
+        assertEquals(listOf(5, 10, 15), config.snoozeDurationPresetMinutes)
+        assertEquals(3, config.defaultMaxSnoozeCount)
+        assertEquals(10, config.defaultFollowUpDelayMinutes)
+        assertEquals(listOf(5, 10, 15, 30), config.followUpDelayPresetMinutes)
+        assertEquals(15, config.maxAlarmRingDurationMinutes)
+        assertEquals(0.35f, config.mathsChallengeVolumeDuckRatio, 0.0001f)
+        assertEquals(50, config.maxLocalAlarmsPerUser)
+        assertEquals(80, config.maxAlarmLabelLength)
+        assertEquals(2, config.clockJumpGraceWindowMinutes)
     }
 
     @Test(expected = IllegalArgumentException::class)
@@ -33,5 +43,15 @@ class AppConfigTest {
     @Test(expected = IllegalArgumentException::class)
     fun leadTimeNotExceedingSafetyBuffer_isRejected() {
         AppConfig(minRemoteAlarmLeadTimeMinutes = 2, minSchedulingSafetyBufferMinutes = 2L)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun invalidSnoozeDefaultNotInPresets_isRejected() {
+        AppConfig(defaultSnoozeDurationMinutes = 7)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun invalidVolumeDuckRatio_isRejected() {
+        AppConfig(mathsChallengeVolumeDuckRatio = 1.5f)
     }
 }

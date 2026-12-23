@@ -12,7 +12,9 @@ import com.uplift.app.core.network.AuthDeepLinkHandler
 import com.uplift.app.core.network.CircleInviteDeepLinkHandler
 import com.uplift.app.core.security.EncryptedPendingInviteStore
 import com.uplift.app.domain.repository.AuthRepository
+import com.uplift.app.platform.alarm.AlarmActions
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -35,6 +37,8 @@ class MainActivity : ComponentActivity() {
     @Inject
     lateinit var authRepository: AuthRepository
 
+    private val openAlarmId = MutableStateFlow<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
@@ -49,6 +53,8 @@ class MainActivity : ComponentActivity() {
                     circleInviteDeepLinkHandler = circleInviteDeepLinkHandler,
                     pendingInviteStore = pendingInviteStore,
                     authRepository = authRepository,
+                    pendingOpenAlarmIdFlow = openAlarmId,
+                    onConsumeOpenAlarmId = { openAlarmId.value = null },
                 )
             }
         }
@@ -61,6 +67,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun processDeepLink(intent: Intent?) {
+        intent?.getStringExtra(AlarmActions.EXTRA_OPEN_ALARM_ID)?.let { alarmId ->
+            openAlarmId.value = alarmId
+            return
+        }
         if (intent?.data == null) return
         lifecycleScope.launch {
             val handledAuth = authDeepLinkHandler.handleIntent(intent) != null

@@ -16,6 +16,7 @@ import com.uplift.app.core.security.EncryptedSessionManager
 import com.uplift.app.core.security.SharedPrefsBarrierStateStore
 import com.uplift.app.data.local.db.UpliftDatabase
 import com.uplift.app.domain.repository.CircleRepository
+import com.uplift.app.platform.alarm.AlarmAccountCleanupHook
 import dagger.Binds
 import dagger.Module
 import dagger.Provides
@@ -58,6 +59,7 @@ object SecurityModule {
         encryptedSessionManager: EncryptedSessionManager,
         supabaseClientProvider: SupabaseClientProvider,
         circleRepositoryProvider: Provider<CircleRepository>,
+        alarmCleanupHookProvider: Provider<AlarmAccountCleanupHook>,
         database: UpliftDatabase,
         userDataStore: DataStore<Preferences>,
     ): AccountTransitionBarrier = AccountTransitionBarrier(
@@ -76,6 +78,11 @@ object SecurityModule {
                     loader.diskCache?.clear()
                 }
             },
+            AccountCleanupStage.CANCEL_LOCAL_ALARMS to {
+                // Cancel AlarmManager PendingIntents, active ringing, and alarm notifications
+                // BEFORE wiping Room so no previous-account alarms survive logout/account switch.
+                alarmCleanupHookProvider.get().cancelAllAlarmsAndRinging()
+            },
             AccountCleanupStage.CLEAR_ROOM_DB to {
                 withContext(Dispatchers.IO) {
                     database.clearAllTables()
@@ -90,6 +97,12 @@ object SecurityModule {
                     }
                     check(database.cachedCircleDao().countAllActivities() == 0) {
                         "Room cached_circle_activities was not cleared."
+                    }
+                    check(database.localAlarmDao().countAllAlarms() == 0) {
+                        "Room local_alarms was not cleared."
+                    }
+                    check(database.localAlarmDao().countAllInstances() == 0) {
+                        "Room alarm_instances was not cleared."
                     }
                 }
             },
