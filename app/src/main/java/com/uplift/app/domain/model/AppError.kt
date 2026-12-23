@@ -20,6 +20,19 @@ sealed interface AppError {
     data object SessionExpired : AppError
     data object Unauthorized : AppError
     data object DeepLinkInvalidOrExpired : AppError
+    // Stage 4: Circles
+    data object CircleUnavailable : AppError
+    data object CircleConflict : AppError
+    data object InsufficientCirclePermission : AppError
+    data object InviteInvalid : AppError
+    data object InviteExpired : AppError
+    data object InviteExhausted : AppError
+    data object AlreadyCircleMember : AppError
+    data object OwnerTransferRequired : AppError
+    data object SoleOwnerMustDelete : AppError
+    data object CircleLimitReached : AppError
+    data object MemberLimitReached : AppError
+    data object ActiveInviteLimitReached : AppError
     data class Validation(val message: String) : AppError
     data class Unknown(val message: String = "Something went wrong. Please try again.") : AppError
 }

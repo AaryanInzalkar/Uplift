@@ -11,8 +11,11 @@ import io.github.jan.supabase.createSupabaseClient
 import io.github.jan.supabase.functions.Functions
 import io.github.jan.supabase.logging.LogLevel
 import io.github.jan.supabase.postgrest.Postgrest
+import io.github.jan.supabase.realtime.Realtime
+import io.github.jan.supabase.realtime.realtime
 import io.github.jan.supabase.storage.Storage
 import io.ktor.client.engine.okhttp.OkHttp
+import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -57,12 +60,25 @@ class SupabaseClientProvider @Inject constructor(
             install(Postgrest)
             install(Functions)
             install(Storage)
+            install(Realtime)
         }
     }
 
     fun requireClient(): SupabaseClient = lazyClient
 
     fun clientOrNull(): SupabaseClient? = if (isConfigured) lazyClient else null
+
+    /**
+     * Unsubscribes all Realtime channels and closes the WebSocket cleanly during logout
+     * or account switch so a previous account never receives events after transition.
+     */
+    suspend fun disconnectRealtimeSafely() {
+        val client = clientOrNull() ?: return
+        withTimeoutOrNull(2_000L) {
+            runCatching { client.realtime.removeAllChannels() }
+            runCatching { client.realtime.disconnect() }
+        }
+    }
 
     /**
      * Ensures signed URLs returned by local Docker containers point to the emulator host

@@ -49,6 +49,7 @@ import com.uplift.app.core.designsystem.theme.UpliftTheme
 fun SetupChecklistScreen(
     onBack: () -> Unit,
     onFinish: () -> Unit,
+    onOpenCircles: () -> Unit = {},
     viewModel: SetupChecklistViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -97,6 +98,7 @@ fun SetupChecklistScreen(
                     icon = Icons.Outlined.Groups,
                     title = stringResource(R.string.checklist_circle_title),
                     status = stringResource(R.string.checklist_circle_status),
+                    onClick = onOpenCircles,
                 )
                 Spacer(modifier = Modifier.height(UpliftTheme.spacing.space3))
                 ChecklistItemCard(
@@ -160,8 +162,9 @@ private fun ChecklistItemCard(
     icon: ImageVector,
     title: String,
     status: String,
+    onClick: (() -> Unit)? = null,
 ) {
-    UpliftCard {
+    UpliftCard(onClick = onClick) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(UpliftTheme.spacing.space4),

@@ -3658,7 +3658,7 @@ The following values must be finalised before their relevant features enter prod
 11. Challenge definitions and reward rules.
 12. Alarm event retention period.
 13. Notification retention period.
-14. Circle ownership transfer policy.
+14. Circle ownership transfer policy: RESOLVED — see Approved Stage 4 Decisions & Migration 002 Checklist below.
 15. Shared task-list ownership transfer policy.
 16. Account deletion retention rules.
 17. Whether multiple devices may receive alarm delivery or only one primary device.
@@ -3691,6 +3691,31 @@ These values must live in central configuration or database settings rather than
 9. Author **complete RLS policies** across all user-facing tables (including scoped Circle-member profile reads) + column-restricted `UPDATE (read_at)` grant on `notifications` + `register-device`-only writes on `devices` + minimal sender eligibility RPC for remote alarms.
 10. Keep `award-xp` and `process-alarm-delivery` **internal-only** (never client-callable HTTP Edge Functions).
 11. Add PostgreSQL-backed `rate_limit_buckets` table and atomic rate-limit RPC (no Redis required for MVP).
+
+### Approved Stage 4 Decisions & Migration 002 Checklist
+
+**Approved Stage 4 decisions:**
+1. **Invitations:** Link/code invitations only (`token_hash` = SHA-256 of 128-bit high-entropy token; never store raw tokens server-side). Validated preview returns only `{ circle_name, member_count, expires_at, already_member }` after active/unexpired/unblocked checks, with explicit **Accept & Join** and **Decline** (decline does not consume a use). No direct username invitations.
+2. **Role permissions matrix:**
+   - **Owner** (strictly 1 per Circle): Edit Circle, upload/remove Circle image, create/revoke invites, promote `member -> admin`, demote `admin -> member`, remove `admin` or `member`, transfer ownership, delete Circle.
+   - **Admin:** Edit Circle name/description/image, create/revoke invites, remove `member`s only. Cannot promote/demote, remove another `admin`, transfer ownership, or delete Circle.
+   - **Member:** View Circle, members, safe co-member profiles, and Circle activity; mute/block members; leave Circle.
+3. **Ownership & account deletion:** An owner with other members must transfer ownership before leaving (`OWNER_TRANSFER_REQUIRED`). A sole remaining owner must delete the Circle directly. Future `delete-account` requires explicit user resolution of every owned Circle (transfer or delete first; no silent automatic reassignment).
+4. **Co-member profile visibility:** Keep `public.profiles` RLS strictly self-only (`id = (SELECT auth.uid())`). Expose co-member profiles exclusively through a reviewed `SECURITY DEFINER` RPC `public.get_circle_members_with_profiles(p_circle_id UUID)` that enforces `is_circle_member(p_circle_id)` and returns only `{ user_id, role, joined_at, username, display_name, bio, avatar_path }`. Never expose `onboarding_completed_at` or future private columns.
+5. **Circle images:** Include the private `circle-images` Storage bucket (`5 MiB`, `image/jpeg`, `image/png`, `image/webp`; zero direct client writes), the `upload-circle-image` Edge Function (owner/admin only, magic-byte validation, old-object cleanup), and Android Photo Picker integration in Stage 4.
+6. **Provisional Circle limits & presets (centralized in `AppConfig`, mirrored server-side):**
+   - Circle name: `2–60` trimmed chars; description: `0–240` chars.
+   - Max Circles per user: `20` memberships (`10` owned).
+   - Max members per Circle: `25`.
+   - Max active invite links per Circle: `5`.
+   - Invite expiry presets: `24 hours`, `7 days` (default), `30 days`.
+   - Invite `max_uses` presets: `1`, `5`, `10` (default), `25`.
+   - Circle image max upload size: `5 MiB` (JPEG/PNG/WebP).
+
+**Additional Stage 4 security & consistency requirements (Migration 002 & Android):**
+- **Requirement A — Single-owner database invariant:** In addition to the partial unique index `circle_members_one_owner_idx ON public.circle_members (circle_id) WHERE role = 'owner'`, add `DEFERRABLE INITIALLY DEFERRED` constraint triggers on both `public.circles` (`AFTER INSERT OR UPDATE OF owner_user_id`) and `public.circle_members` (`AFTER INSERT OR UPDATE OF role, user_id, circle_id OR DELETE`) asserting at transaction commit that for every existing Circle there is exactly one `circle_members` row with `role = 'owner'` and its `user_id` equals `circles.owner_user_id` (skipping cleanly when the parent `circles` row was deleted in the same transaction). Paired with transactional RPCs (`create_circle_tx`, `transfer_circle_ownership_tx`, `remove_or_leave_circle_tx`, `delete_circle_tx`).
+- **Requirement B — Realtime as untrusted invalidation hints:** Treat Supabase Realtime events solely as triggers to re-query authoritative backend state under RLS — never as the source of truth for authorization or membership. Reconcile against the backend on WebSocket reconnect and app foreground resume (`ON_START`). Perform set-difference purges against local Room Circle caches so removed/deleted Circles are purged immediately even if a `DELETE` event is missed. Disconnect all channels in `AccountTransitionBarrier`.
+- **Requirement C — Process-death-safe invite deep links:** Use a short-lived Tink-encrypted `EncryptedPendingInviteStore` (separate `uplift_pending_invite` key with distinct AAD in `uplift_secure_auth` DataStore, 30-min TTL, `capturedWhileAuthenticatedUserId` isolation) to survive Android process death during login/email verification, plus a clean reopen-link fallback if expired or reset. Keep `JoinCircleRoute` parameterless so raw invite tokens never enter Navigation args, `SavedStateHandle`, Bundle state, Room, or logs.
 
 ---
 

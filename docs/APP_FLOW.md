@@ -45,6 +45,9 @@ The following defaults remove ambiguity from the PRD:
 12. Circle leaderboards are included. Global leaderboards are excluded.
 13. Full chat, shared calendar, AI assistant, public feeds, and iOS are outside Version 1.
 14. The interface should use plain, supportive language. It must not shame users for missed tasks or unconfirmed alarms.
+15. Circle invitations use link/code invites only with a post-validation preview (**Accept & Join** / **Decline**; declining never consumes a use). Direct username invitations are excluded from Stage 4 to avoid public user discovery and enumeration spam.
+16. Circle roles follow a single-owner matrix: **Owner** (full management, role changes, ownership transfer, delete), **Admin** (edit Circle, manage invites, remove members only), and **Member** (view, mute/block, leave). Owners with other members must transfer ownership before leaving; sole owners must delete the Circle; future account deletion requires explicit resolution of owned Circles.
+17. Unimplemented future-stage actions (such as shared tasks, leaderboards, nudges, and remote alarms on Circle Detail / Member Profile) are omitted until their respective stages land so zero dead controls appear.
 
 ### 0.3 Terms used in the interface
 

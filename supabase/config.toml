@@ -55,3 +55,6 @@ max_frequency = "1s"
 enabled = true
 policy = "oneshot"
 inspector_port = 8083
+
+[realtime]
+enabled = true

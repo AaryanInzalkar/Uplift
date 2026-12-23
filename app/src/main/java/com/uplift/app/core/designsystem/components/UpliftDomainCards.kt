@@ -184,6 +184,8 @@ fun UpliftCircleCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     recentActivity: String? = null,
+    imageModel: Any? = null,
+    memberImageModels: List<Any?>? = null,
 ) {
     UpliftCard(
         modifier = modifier,
@@ -193,7 +195,7 @@ fun UpliftCircleCard(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            UpliftAvatar(name = name, size = UpliftAvatarSize.Large)
+            UpliftAvatar(name = name, size = UpliftAvatarSize.Large, imageModel = imageModel)
             Spacer(modifier = Modifier.width(UpliftTheme.spacing.space3))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -224,7 +226,11 @@ fun UpliftCircleCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 if (memberNames.isNotEmpty()) {
-                    UpliftAvatarGroup(names = memberNames, size = UpliftAvatarSize.Small)
+                    UpliftAvatarGroup(
+                        names = memberNames,
+                        size = UpliftAvatarSize.Small,
+                        imageModels = memberImageModels,
+                    )
                 }
                 if (!recentActivity.isNullOrBlank()) {
                     Spacer(modifier = Modifier.width(UpliftTheme.spacing.space3))
@@ -251,6 +257,9 @@ fun UpliftMemberRow(
     roleLabel: String,
     modifier: Modifier = Modifier,
     roleTone: UpliftStatusTone = UpliftStatusTone.Neutral,
+    subtitle: String? = null,
+    avatarName: String = name,
+    imageModel: Any? = null,
     onClick: (() -> Unit)? = null,
     trailingContent: @Composable (() -> Unit)? = null,
 ) {
@@ -264,7 +273,7 @@ fun UpliftMemberRow(
                 .defaultMinSize(minHeight = UpliftTheme.spacing.minTouchTarget),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            UpliftAvatar(name = name, size = UpliftAvatarSize.Medium)
+            UpliftAvatar(name = avatarName, size = UpliftAvatarSize.Medium, imageModel = imageModel)
             Spacer(modifier = Modifier.width(UpliftTheme.spacing.space3))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -274,6 +283,16 @@ fun UpliftMemberRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (!subtitle.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = UpliftTheme.colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Spacer(modifier = Modifier.height(UpliftTheme.spacing.space1))
                 UpliftStatusChip(label = roleLabel, tone = roleTone)
             }

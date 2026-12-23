@@ -9,19 +9,31 @@ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.lifecycleScope
 import com.uplift.app.core.designsystem.theme.UpliftTheme
 import com.uplift.app.core.network.AuthDeepLinkHandler
+import com.uplift.app.core.network.CircleInviteDeepLinkHandler
+import com.uplift.app.core.security.EncryptedPendingInviteStore
+import com.uplift.app.domain.repository.AuthRepository
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 /**
  * Main single-top activity hosting the Uplift Compose shell and handling incoming
- * `uplift://auth-callback` PKCE deep links for email verification and password recovery.
+ * `uplift://auth-callback` PKCE and `uplift://circles/join` invitation deep links.
  */
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
 
     @Inject
     lateinit var authDeepLinkHandler: AuthDeepLinkHandler
+
+    @Inject
+    lateinit var circleInviteDeepLinkHandler: CircleInviteDeepLinkHandler
+
+    @Inject
+    lateinit var pendingInviteStore: EncryptedPendingInviteStore
+
+    @Inject
+    lateinit var authRepository: AuthRepository
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
@@ -32,7 +44,12 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             UpliftTheme {
-                UpliftApp(authDeepLinkHandler = authDeepLinkHandler)
+                UpliftApp(
+                    authDeepLinkHandler = authDeepLinkHandler,
+                    circleInviteDeepLinkHandler = circleInviteDeepLinkHandler,
+                    pendingInviteStore = pendingInviteStore,
+                    authRepository = authRepository,
+                )
             }
         }
     }
@@ -46,7 +63,13 @@ class MainActivity : ComponentActivity() {
     private fun processDeepLink(intent: Intent?) {
         if (intent?.data == null) return
         lifecycleScope.launch {
-            authDeepLinkHandler.handleIntent(intent)
+            val handledAuth = authDeepLinkHandler.handleIntent(intent) != null
+            if (!handledAuth) {
+                circleInviteDeepLinkHandler.handleIntent(
+                    intent = intent,
+                    currentUserId = authRepository.currentUserIdOrNull(),
+                )
+            }
         }
     }
 }

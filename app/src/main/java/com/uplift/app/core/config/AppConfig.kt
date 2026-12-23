@@ -90,6 +90,53 @@ data class AppConfig(
 
     /** Public Privacy Policy URL placeholder (HTTPS). */
     val privacyPolicyUrl: String = "https://uplift.app/privacy",
+
+    // --- Stage 4: Circles, Membership, Invites & Image Limits (provisional defaults) ---
+
+    /** Minimum trimmed Circle name length. Server: `circles_name_length_chk`. */
+    val minCircleNameLength: Int = 2,
+
+    /** Maximum trimmed Circle name length. Server: `circles_name_length_chk`. */
+    val maxCircleNameLength: Int = 60,
+
+    /** Maximum Circle description length. Server: `circles_description_length_chk`. */
+    val maxCircleDescriptionLength: Int = 240,
+
+    /** Maximum Circle memberships per user. Server: `create_circle_tx` & `redeem_circle_invite_tx`. */
+    val maxCirclesPerUser: Int = 20,
+
+    /** Maximum owned Circles per user. Server: `create_circle_tx`. */
+    val maxOwnedCirclesPerUser: Int = 10,
+
+    /** Maximum members per Circle. Server: `redeem_circle_invite_tx`. */
+    val maxMembersPerCircle: Int = 25,
+
+    /** Maximum active invite links per Circle. Server: `create_circle_invite_tx`. */
+    val maxActiveInvitesPerCircle: Int = 5,
+
+    /** Default invite expiry duration (days). */
+    val defaultInviteExpiryDays: Int = 7,
+
+    /** Allowed invite expiry presets (days). Server: `circle-invites`. */
+    val inviteExpiryPresetDays: List<Int> = listOf(1, 7, 30),
+
+    /** Default invite max uses. */
+    val defaultInviteMaxUses: Int = 10,
+
+    /** Allowed invite max-uses presets. Server: `circle-invites`. */
+    val inviteMaxUsesPresets: List<Int> = listOf(1, 5, 10, 25),
+
+    /** Maximum Circle image upload size (bytes). Server: `circle-images` bucket & `upload-circle-image` (5 MB). */
+    val maxCircleImageUploadBytes: Long = 5L * 1024L * 1024L,
+
+    /** Short-lived TTL for encrypted pending unauthenticated invite deep links (minutes). */
+    val pendingInviteDeepLinkTtlMinutes: Long = 30L,
+
+    /** Custom-scheme host for Circle invite deep links (`uplift://circles/join?token=...`). */
+    val circleInviteHost: String = "circles",
+
+    /** Custom-scheme path for Circle invite deep links. */
+    val circleInvitePath: String = "/join",
 ) {
     val authRedirectBaseUrl: String
         get() = "$authRedirectScheme://$authRedirectHost"
@@ -114,5 +161,15 @@ data class AppConfig(
         require(maxAvatarUploadBytes > 0)
         require(allowedAvatarMimeTypes.isNotEmpty())
         require(verificationResendCooldownSeconds > 0)
+        require(minCircleNameLength in 1..maxCircleNameLength)
+        require(maxCircleDescriptionLength >= 0)
+        require(maxCirclesPerUser > 0)
+        require(maxOwnedCirclesPerUser in 1..maxCirclesPerUser)
+        require(maxMembersPerCircle > 0)
+        require(maxActiveInvitesPerCircle > 0)
+        require(defaultInviteExpiryDays in inviteExpiryPresetDays)
+        require(defaultInviteMaxUses in inviteMaxUsesPresets)
+        require(maxCircleImageUploadBytes > 0)
+        require(pendingInviteDeepLinkTtlMinutes > 0)
     }
 }

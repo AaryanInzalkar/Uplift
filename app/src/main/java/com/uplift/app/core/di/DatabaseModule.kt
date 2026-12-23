@@ -7,6 +7,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import androidx.room.Room
 import com.uplift.app.data.local.db.AppMetadataDao
 import com.uplift.app.data.local.db.UpliftDatabase
+import com.uplift.app.data.local.db.dao.CachedCircleDao
 import com.uplift.app.data.local.db.dao.CachedProfileDao
 import dagger.Module
 import dagger.Provides
@@ -37,7 +38,10 @@ object DatabaseModule {
         UpliftDatabase::class.java,
         UpliftDatabase.DATABASE_NAME,
     )
-        .addMigrations(UpliftDatabase.MIGRATION_1_2)
+        .addMigrations(
+            UpliftDatabase.MIGRATION_1_2,
+            UpliftDatabase.MIGRATION_2_3,
+        )
         .build()
 
     @Provides
@@ -47,6 +51,10 @@ object DatabaseModule {
     @Provides
     fun provideCachedProfileDao(database: UpliftDatabase): CachedProfileDao =
         database.cachedProfileDao()
+
+    @Provides
+    fun provideCachedCircleDao(database: UpliftDatabase): CachedCircleDao =
+        database.cachedCircleDao()
 
     @Provides
     @Singleton

@@ -18,7 +18,14 @@ import com.uplift.app.features.auth.SignUpScreen
 import com.uplift.app.features.auth.SplashScreen
 import com.uplift.app.features.auth.VerifyEmailScreen
 import com.uplift.app.features.auth.WelcomeScreen
+import com.uplift.app.features.circles.CircleDetailScreen
+import com.uplift.app.features.circles.CircleMembersScreen
+import com.uplift.app.features.circles.CircleSettingsScreen
 import com.uplift.app.features.circles.CirclesScreen
+import com.uplift.app.features.circles.CreateCircleScreen
+import com.uplift.app.features.circles.InviteMembersScreen
+import com.uplift.app.features.circles.JoinCircleScreen
+import com.uplift.app.features.circles.MemberProfileScreen
 import com.uplift.app.features.home.HomeScreen
 import com.uplift.app.features.profile.EditProfileScreen
 import com.uplift.app.features.profile.ProfileScreen
@@ -134,13 +141,96 @@ fun UpliftNavHost(
         composable<SetupChecklistRoute> {
             SetupChecklistScreen(
                 onBack = { navController.popBackStack() },
+                onOpenCircles = {
+                    clearAndNavigate(CirclesRoute)
+                },
                 onFinish = { clearAndNavigate(HomeRoute) },
             )
         }
 
         // Five approved primary tabs
         composable<HomeRoute> { HomeScreen() }
-        composable<CirclesRoute> { CirclesScreen() }
+        composable<CirclesRoute> {
+            CirclesScreen(
+                onCreateCircle = { navController.navigate(CreateCircleRoute) },
+                onJoinCircle = { navController.navigate(JoinCircleRoute) },
+                onOpenCircle = { circleId -> navController.navigate(CircleDetailRoute(circleId)) },
+                onShowMessage = onShowMessage,
+            )
+        }
+        composable<CreateCircleRoute> {
+            CreateCircleScreen(
+                onBack = { navController.popBackStack() },
+                onCircleCreated = { circleId, warning ->
+                    onShowMessage(warning ?: "Circle created! Invite friends to join.")
+                    navController.navigate(CircleDetailRoute(circleId)) {
+                        popUpTo(CreateCircleRoute) { inclusive = true }
+                    }
+                },
+            )
+        }
+        composable<JoinCircleRoute> {
+            JoinCircleScreen(
+                onBack = { navController.popBackStack() },
+                onJoined = { circleId, circleName ->
+                    onShowMessage("You've joined $circleName.")
+                    navController.navigate(CircleDetailRoute(circleId)) {
+                        popUpTo(JoinCircleRoute) { inclusive = true }
+                    }
+                },
+            )
+        }
+        composable<CircleDetailRoute> {
+            CircleDetailScreen(
+                onBack = { navController.popBackStack() },
+                onOpenMembers = { id -> navController.navigate(CircleMembersRoute(id)) },
+                onOpenInvites = { id -> navController.navigate(InviteMembersRoute(id)) },
+                onOpenSettings = { id -> navController.navigate(CircleSettingsRoute(id)) },
+            )
+        }
+        composable<CircleMembersRoute> {
+            CircleMembersScreen(
+                onBack = { navController.popBackStack() },
+                onOpenInvites = { id -> navController.navigate(InviteMembersRoute(id)) },
+                onOpenMemberProfile = { circleId, userId ->
+                    navController.navigate(MemberProfileRoute(circleId, userId))
+                },
+                onLeftCircle = {
+                    onShowMessage("You left the Circle.")
+                    navController.navigate(CirclesRoute) {
+                        popUpTo(CirclesRoute) { inclusive = false }
+                        launchSingleTop = true
+                    }
+                },
+                onShowMessage = onShowMessage,
+            )
+        }
+        composable<InviteMembersRoute> {
+            InviteMembersScreen(
+                onBack = { navController.popBackStack() },
+                onShowMessage = onShowMessage,
+            )
+        }
+        composable<MemberProfileRoute> {
+            MemberProfileScreen(
+                onBack = { navController.popBackStack() },
+                onShowMessage = onShowMessage,
+            )
+        }
+        composable<CircleSettingsRoute> {
+            CircleSettingsScreen(
+                onBack = { navController.popBackStack() },
+                onOpenMembers = { id -> navController.navigate(CircleMembersRoute(id)) },
+                onOpenInvites = { id -> navController.navigate(InviteMembersRoute(id)) },
+                onLeftOrDeleted = {
+                    navController.navigate(CirclesRoute) {
+                        popUpTo(CirclesRoute) { inclusive = false }
+                        launchSingleTop = true
+                    }
+                },
+                onShowMessage = onShowMessage,
+            )
+        }
         composable<TasksRoute> { TasksScreen() }
         composable<ActivityRoute> { ActivityScreen() }
         composable<ProfileRoute> {

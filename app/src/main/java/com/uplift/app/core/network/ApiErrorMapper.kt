@@ -44,8 +44,22 @@ object ApiErrorMapper {
             "INVALID_USERNAME" -> AppError.InvalidUsername
             "INVALID_IMAGE_FORMAT" -> AppError.InvalidImageFormat
             "FILE_TOO_LARGE" -> AppError.FileTooLarge
+            "CIRCLE_UNAVAILABLE", "MEMBER_NOT_FOUND" -> AppError.CircleUnavailable
+            "CIRCLE_CONFLICT" -> AppError.CircleConflict
+            "INSUFFICIENT_ROLE" -> AppError.InsufficientCirclePermission
+            "INVITE_INVALID" -> AppError.InviteInvalid
+            "INVITE_EXPIRED" -> AppError.InviteExpired
+            "INVITE_EXHAUSTED" -> AppError.InviteExhausted
+            "ALREADY_MEMBER" -> AppError.AlreadyCircleMember
+            "OWNER_TRANSFER_REQUIRED" -> AppError.OwnerTransferRequired
+            "SOLE_OWNER_MUST_DELETE" -> AppError.SoleOwnerMustDelete
+            "CIRCLE_LIMIT_REACHED" -> AppError.CircleLimitReached
+            "MEMBER_LIMIT_REACHED" -> AppError.MemberLimitReached
+            "ACTIVE_INVITE_LIMIT_REACHED" -> AppError.ActiveInviteLimitReached
             else -> when (statusCode) {
                 401 -> AppError.Unauthorized
+                403 -> AppError.InsufficientCirclePermission
+                404 -> AppError.CircleUnavailable
                 413 -> AppError.FileTooLarge
                 429 -> AppError.RateLimited
                 else -> AppError.Unknown()
@@ -80,6 +94,8 @@ object ApiErrorMapper {
         val raw = (error.message.orEmpty() + " " + error.description.orEmpty()).lowercase()
         return when {
             code == "UNAUTHORIZED" || error.statusCode == 401 -> AppError.Unauthorized
+            code == "INSUFFICIENT_ROLE" || error.statusCode == 403 -> AppError.InsufficientCirclePermission
+            code == "CIRCLE_UNAVAILABLE" -> AppError.CircleUnavailable
             code == "RATE_LIMITED" || error.statusCode == 429 -> AppError.RateLimited
             code == "INVALID_USERNAME" -> AppError.InvalidUsername
             code == "INVALID_IMAGE_FORMAT" -> AppError.InvalidImageFormat

@@ -37,6 +37,30 @@ fun AppError.toUserMessage(): String = when (this) {
         "Please log in to continue."
     AppError.DeepLinkInvalidOrExpired ->
         "This link is invalid or has expired. Request a new one to continue."
+    AppError.CircleUnavailable ->
+        "This Circle is no longer available."
+    AppError.CircleConflict ->
+        "This Circle was updated by someone else. Reload and try again."
+    AppError.InsufficientCirclePermission ->
+        "You don't have permission for this action."
+    AppError.InviteInvalid ->
+        "This invite link or code is invalid."
+    AppError.InviteExpired ->
+        "This invite link has expired. Ask an admin for a new one."
+    AppError.InviteExhausted ->
+        "This invite link has reached its usage limit."
+    AppError.AlreadyCircleMember ->
+        "You're already a member of this Circle."
+    AppError.OwnerTransferRequired ->
+        "Transfer ownership to another member before leaving this Circle."
+    AppError.SoleOwnerMustDelete ->
+        "You're the only member left. Delete the Circle instead of leaving."
+    AppError.CircleLimitReached ->
+        "You've reached the maximum number of Circles."
+    AppError.MemberLimitReached ->
+        "This Circle is currently full."
+    AppError.ActiveInviteLimitReached ->
+        "This Circle already has the maximum number of active invites. Revoke one first."
     is AppError.Validation -> message
     is AppError.Unknown -> message
 }

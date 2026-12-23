@@ -105,6 +105,7 @@ fun UpliftAvatarGroup(
     modifier: Modifier = Modifier,
     maxVisible: Int = 3,
     size: UpliftAvatarSize = UpliftAvatarSize.Small,
+    imageModels: List<Any?>? = null,
 ) {
     if (names.isEmpty()) return
 
@@ -126,6 +127,7 @@ fun UpliftAvatarGroup(
             UpliftAvatar(
                 name = memberName,
                 size = size,
+                imageModel = imageModels?.getOrNull(index),
                 modifier = Modifier.zIndex((visible.size - index).toFloat()),
             )
         }

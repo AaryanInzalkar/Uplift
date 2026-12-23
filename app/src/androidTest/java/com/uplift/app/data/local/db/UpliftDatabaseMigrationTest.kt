@@ -54,7 +54,85 @@ class UpliftDatabaseMigrationTest {
         migrated.close()
     }
 
+    @Test
+    fun migrate1To3_preservesProfilesAndCreatesCircleCacheTables() {
+        helper.createDatabase(TEST_DB_V3, 1).apply {
+            execSQL(
+                "INSERT INTO app_metadata (`key`, `value`) VALUES ('schema_check', 'ok')",
+            )
+            close()
+        }
+
+        val v2 = helper.runMigrationsAndValidate(
+            TEST_DB_V3,
+            2,
+            true,
+            UpliftDatabase.MIGRATION_1_2,
+        )
+        v2.execSQL(
+            """
+            INSERT INTO cached_profiles
+                (id, username, display_name, bio, avatar_path, onboarding_completed_at, updated_at_epoch_ms)
+            VALUES
+                ('u-1', 'alice', 'Alice', 'Hello', NULL, NULL, 123456)
+            """.trimIndent(),
+        )
+        v2.close()
+
+        val v3 = helper.runMigrationsAndValidate(
+            TEST_DB_V3,
+            3,
+            true,
+            UpliftDatabase.MIGRATION_2_3,
+        )
+
+        v3.query("SELECT username FROM cached_profiles WHERE id = 'u-1'").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("alice", cursor.getString(0))
+        }
+
+        v3.execSQL(
+            """
+            INSERT INTO cached_circles
+                (id, name, description, image_path, owner_user_id, my_role, member_count, preview_members_json, latest_activity_type, latest_activity_at, created_at, updated_at, synced_at_epoch_ms)
+            VALUES
+                ('c-1', 'Study Squad', 'Daily', NULL, 'u-1', 'owner', 1, '[]', 'circle_created', '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z', '2026-12-23T00:00:00Z', 123456)
+            """.trimIndent(),
+        )
+        v3.execSQL(
+            """
+            INSERT INTO cached_circle_members
+                (circle_id, user_id, role, joined_at, username, display_name, bio, avatar_path, synced_at_epoch_ms)
+            VALUES
+                ('c-1', 'u-1', 'owner', '2026-12-23T00:00:00Z', 'alice', 'Alice', NULL, NULL, 123456)
+            """.trimIndent(),
+        )
+        v3.execSQL(
+            """
+            INSERT INTO cached_circle_activities
+                (id, circle_id, actor_user_id, target_user_id, event_type, summary_json, created_at)
+            VALUES
+                ('a-1', 'c-1', 'u-1', NULL, 'circle_created', '{}', '2026-12-23T00:00:00Z')
+            """.trimIndent(),
+        )
+
+        v3.query("SELECT name FROM cached_circles WHERE id = 'c-1'").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("Study Squad", cursor.getString(0))
+        }
+        v3.query("SELECT COUNT(*) FROM cached_circle_members WHERE circle_id = 'c-1'").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals(1, cursor.getInt(0))
+        }
+        v3.query("SELECT COUNT(*) FROM cached_circle_activities WHERE circle_id = 'c-1'").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals(1, cursor.getInt(0))
+        }
+        v3.close()
+    }
+
     companion object {
         private const val TEST_DB = "uplift-migration-test.db"
+        private const val TEST_DB_V3 = "uplift-migration-v3-test.db"
     }
 }

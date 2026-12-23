@@ -1,14 +1,11 @@
 package com.uplift.app
 
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
@@ -21,10 +18,14 @@ import androidx.navigation.compose.rememberNavController
 import com.uplift.app.core.designsystem.components.UpliftAppScaffold
 import com.uplift.app.core.designsystem.components.UpliftNavDestination
 import com.uplift.app.core.designsystem.components.UpliftTopBar
-import com.uplift.app.core.designsystem.theme.UpliftTheme
 import com.uplift.app.core.network.AuthDeepLinkHandler
+import com.uplift.app.core.network.CircleInviteDeepLinkHandler
+import com.uplift.app.core.security.EncryptedPendingInviteStore
+import com.uplift.app.core.security.PendingInviteLoadResult
 import com.uplift.app.domain.model.AuthDeepLinkResult
+import com.uplift.app.domain.repository.AuthRepository
 import com.uplift.app.features.auth.toUserMessage
+import com.uplift.app.navigation.JoinCircleRoute
 import com.uplift.app.navigation.ResetPasswordRoute
 import com.uplift.app.navigation.SplashRoute
 import com.uplift.app.navigation.TopLevelDestination
@@ -32,12 +33,16 @@ import com.uplift.app.navigation.UpliftNavHost
 import kotlinx.coroutines.launch
 
 /**
- * Root Compose shell hosting both full-screen auth/onboarding/edit flows (no bottom bar)
- * and the persistent five-tab authenticated shell (`docs/APP_FLOW.md` §1.1).
+ * Root Compose shell hosting a SINGLE persistent [UpliftNavHost] inside [UpliftAppScaffold].
+ * Toggling `showNavigation` hides/shows bottom navigation or rail without disposing [UpliftNavHost],
+ * preserving scroll position and back-stack state across nested Circle/Profile flows.
  */
 @Composable
 fun UpliftApp(
     authDeepLinkHandler: AuthDeepLinkHandler? = null,
+    circleInviteDeepLinkHandler: CircleInviteDeepLinkHandler? = null,
+    pendingInviteStore: EncryptedPendingInviteStore? = null,
+    authRepository: AuthRepository? = null,
     startDestination: Any = SplashRoute,
 ) {
     val navController = rememberNavController()
@@ -46,9 +51,13 @@ fun UpliftApp(
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
     val inboxNotice = stringResource(R.string.stage2_inbox_notice)
+    val inviteExpiredNotice = stringResource(R.string.circle_invite_link_expired_reopen)
 
     val deepLinkResult by (authDeepLinkHandler?.pendingResult?.collectAsStateWithLifecycle()
-        ?: remember { androidx.compose.runtime.mutableStateOf<AuthDeepLinkResult?>(null) })
+        ?: remember { mutableStateOf<AuthDeepLinkResult?>(null) })
+
+    val pendingInviteSignal by (circleInviteDeepLinkHandler?.pendingInviteSignal?.collectAsStateWithLifecycle()
+        ?: remember { mutableStateOf(0L) })
 
     LaunchedEffect(deepLinkResult) {
         val result = deepLinkResult ?: return@LaunchedEffect
@@ -77,32 +86,58 @@ fun UpliftApp(
 
     val isTopLevelRoute = selectedTopLevel != null
 
-    if (isTopLevelRoute) {
-        val navDestinations = TopLevelDestination.entries.map { destination ->
-            UpliftNavDestination(
-                id = destination.name,
-                label = stringResource(destination.labelResId),
-                selectedIcon = destination.selectedIcon,
-                unselectedIcon = destination.unselectedIcon,
-            )
+    // Route process-death-safe pending Circle invite once user reaches an authenticated top-level tab.
+    LaunchedEffect(isTopLevelRoute, pendingInviteSignal) {
+        if (!isTopLevelRoute) return@LaunchedEffect
+        val userId = authRepository?.currentUserIdOrNull() ?: return@LaunchedEffect
+        val store = pendingInviteStore ?: return@LaunchedEffect
+        if (pendingInviteSignal > 0L) {
+            circleInviteDeepLinkHandler?.consumeSignal()
         }
-
-        UpliftAppScaffold(
-            destinations = navDestinations,
-            selectedDestinationId = selectedTopLevel.name,
-            onSelectDestination = { destinationId ->
-                val target = TopLevelDestination.entries.firstOrNull { it.name == destinationId }
-                    ?: return@UpliftAppScaffold
-                navController.navigate(target.route) {
-                    popUpTo(navController.graph.findStartDestination().id) {
-                        saveState = true
+        when (store.peekForUser(userId)) {
+            is PendingInviteLoadResult.Valid -> {
+                if (currentDestination?.hasRoute(JoinCircleRoute::class) != true) {
+                    navController.navigate(JoinCircleRoute) {
+                        launchSingleTop = true
                     }
-                    launchSingleTop = true
-                    restoreState = true
                 }
-            },
-            snackbarHostState = snackbarHostState,
-            topBar = {
+            }
+            PendingInviteLoadResult.Expired -> {
+                snackbarHostState.showSnackbar(inviteExpiredNotice)
+            }
+            PendingInviteLoadResult.None -> Unit
+        }
+    }
+
+    val navDestinations = remember(selectedTopLevel) {
+        TopLevelDestination.entries
+    }.map { destination ->
+        UpliftNavDestination(
+            id = destination.name,
+            label = stringResource(destination.labelResId),
+            selectedIcon = destination.selectedIcon,
+            unselectedIcon = destination.unselectedIcon,
+        )
+    }
+
+    UpliftAppScaffold(
+        destinations = navDestinations,
+        selectedDestinationId = (selectedTopLevel ?: TopLevelDestination.HOME).name,
+        onSelectDestination = { destinationId ->
+            val target = TopLevelDestination.entries.firstOrNull { it.name == destinationId }
+                ?: return@UpliftAppScaffold
+            navController.navigate(target.route) {
+                popUpTo(navController.graph.findStartDestination().id) {
+                    saveState = true
+                }
+                launchSingleTop = true
+                restoreState = true
+            }
+        },
+        snackbarHostState = snackbarHostState,
+        showNavigation = isTopLevelRoute,
+        topBar = {
+            if (selectedTopLevel != null) {
                 UpliftTopBar(
                     title = stringResource(selectedTopLevel.labelResId),
                     onInboxClick = {
@@ -111,35 +146,16 @@ fun UpliftApp(
                         }
                     },
                 )
-            },
-        ) { innerPadding ->
-            UpliftNavHost(
-                navController = navController,
-                startDestination = startDestination,
-                onShowMessage = { message ->
-                    coroutineScope.launch { snackbarHostState.showSnackbar(message) }
-                },
-                modifier = Modifier.padding(innerPadding),
-            )
-        }
-    } else {
-        Scaffold(
-            containerColor = UpliftTheme.colors.background,
-            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-        ) { innerPadding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-            ) {
-                UpliftNavHost(
-                    navController = navController,
-                    startDestination = startDestination,
-                    onShowMessage = { message ->
-                        coroutineScope.launch { snackbarHostState.showSnackbar(message) }
-                    },
-                )
             }
-        }
+        },
+    ) { innerPadding ->
+        UpliftNavHost(
+            navController = navController,
+            startDestination = startDestination,
+            onShowMessage = { message ->
+                coroutineScope.launch { snackbarHostState.showSnackbar(message) }
+            },
+            modifier = Modifier.padding(innerPadding),
+        )
     }
 }

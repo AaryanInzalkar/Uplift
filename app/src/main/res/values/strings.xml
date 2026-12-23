@@ -165,4 +165,114 @@
     <string name="discard_changes_message">Your unsaved profile edits will be lost.</string>
     <string name="discard_changes_keep">Keep editing</string>
     <string name="discard_changes_confirm">Discard</string>
+
+    <!-- Stage 4: Circles -->
+    <string name="action_back">Back</string>
+    <string name="action_discard">Discard</string>
+    <string name="action_keep_editing">Keep editing</string>
+    <string name="action_back_to_circles">Back to Circles</string>
+    <string name="dialog_discard_title">Discard changes?</string>
+    <string name="dialog_discard_message">Your unsaved changes will be lost.</string>
+    <string name="loading_label">Loading…</string>
+
+    <string name="circles_offline_banner">You\'re offline. Showing last-synced Circles.</string>
+    <string name="circles_create_action">Create Circle</string>
+    <string name="circles_join_action">Join Circle</string>
+    <string name="circles_search_label">Search Circles</string>
+    <string name="circles_search_placeholder">Filter your Circles</string>
+    <string name="circles_load_error_title">Couldn\'t load Circles</string>
+    <string name="circles_empty_title">Your people make progress better.</string>
+    <string name="circles_empty_message">Create a private Circle or join one with an invite link.</string>
+    <string name="circles_search_empty_title">No matching Circles</string>
+    <string name="circles_search_empty_message">Try a different search term.</string>
+    <string name="circles_leave_action">Leave Circle</string>
+    <string name="circles_leave_confirm_title">Leave %1$s?</string>
+    <string name="circles_leave_confirm_message">You\'ll lose access to this Circle\'s members and shared activity.</string>
+
+    <string name="create_circle_title">Create Circle</string>
+    <string name="circle_choose_image">Choose image</string>
+    <string name="circle_remove_image">Remove</string>
+    <string name="circle_name_label">Circle name</string>
+    <string name="circle_name_placeholder">Study Group</string>
+    <string name="circle_name_helper">2–60 characters.</string>
+    <string name="circle_description_label">Description</string>
+    <string name="circle_description_placeholder">What is this Circle focused on?</string>
+    <string name="circle_description_helper">Optional, up to 240 characters.</string>
+
+    <string name="join_circle_title">Join Circle</string>
+    <string name="join_circle_subtitle">Paste an invite link or code shared by a Circle owner or admin.</string>
+    <string name="join_circle_input_label">Invite link or code</string>
+    <string name="join_circle_input_placeholder">uplift://circles/join?token=…</string>
+    <string name="join_circle_check_action">Check invite</string>
+    <string name="join_circle_accept_action">Accept &amp; join</string>
+    <string name="join_circle_decline_action">Decline</string>
+    <string name="join_circle_already_member_badge">Already a member</string>
+    <string name="circle_invite_link_expired_reopen">Your pending invite link expired. Open the invite link again or paste a code.</string>
+
+    <string name="circle_detail_fallback_title">Circle</string>
+    <string name="circle_unavailable_title">Circle unavailable</string>
+    <string name="circle_unavailable_message">This Circle was deleted or you no longer have access.</string>
+    <string name="circle_view_members">View members</string>
+    <string name="circle_invite_action">Invite</string>
+    <string name="circle_settings_action">Settings</string>
+    <string name="circle_activity_title">Recent activity</string>
+    <string name="circle_activity_empty">Your Circle\'s shared activity will appear here.</string>
+    <string name="circle_activity_load_more">Load more activity</string>
+
+    <string name="circle_members_title">Members</string>
+    <string name="owner_leave_hint">As owner, transfer ownership to another member before leaving this Circle.</string>
+    <string name="member_promote_admin">Promote to Admin</string>
+    <string name="member_demote_member">Demote to Member</string>
+    <string name="member_transfer_ownership">Transfer ownership</string>
+    <string name="member_transfer_confirm_title">Transfer ownership?</string>
+    <string name="member_transfer_confirm_message">%1$s will become the owner and you will become an admin.</string>
+    <string name="member_remove_action">Remove member</string>
+    <string name="member_remove_confirm_title">Remove %1$s?</string>
+    <string name="member_remove_confirm_message">They will immediately lose access to this Circle.</string>
+
+    <string name="invite_members_title">Invite members</string>
+    <string name="invite_members_subtitle">Invite links are shown once when created. Uplift stores only a secure hash.</string>
+    <string name="invite_one_time_label">Copy this link now — it won\'t be shown again</string>
+    <string name="invite_meta_summary">%1$d of %2$d uses · Expires %3$s</string>
+    <string name="invite_copy_link">Copy link</string>
+    <string name="invite_share_link">Share link</string>
+    <string name="invite_link_copied">Invite link copied.</string>
+    <string name="invite_expiry_label">Link expiry</string>
+    <string name="invite_max_uses_label">Maximum uses</string>
+    <string name="invite_create_link">Create invite link</string>
+    <string name="invite_regenerate_link">Regenerate (revoke old links)</string>
+    <string name="invite_active_title">Active invites</string>
+    <string name="invite_active_empty">No active invite links yet.</string>
+    <string name="invite_uses_count">%1$d / %2$d uses</string>
+    <string name="invite_expires_at">Expires %1$s</string>
+    <string name="invite_revoke_action">Revoke</string>
+
+    <string name="member_profile_title">Member</string>
+    <string name="member_unavailable_title">Profile unavailable</string>
+    <string name="member_unavailable_message">This profile isn\'t available in this Circle.</string>
+    <string name="member_shared_activity_title">Shared activity</string>
+    <string name="member_shared_activity_empty">No shared activity yet.</string>
+    <string name="member_mute_action">Mute</string>
+    <string name="member_unmute_action">Unmute</string>
+    <string name="member_mute_confirm_title">Mute %1$s?</string>
+    <string name="member_unmute_confirm_title">Unmute %1$s?</string>
+    <string name="member_mute_confirm_message">Their non-critical updates will be muted for you.</string>
+    <string name="member_unmute_confirm_message">You\'ll receive updates from them again.</string>
+    <string name="member_muted_badge">Muted</string>
+    <string name="member_block_action">Block</string>
+    <string name="member_unblock_action">Unblock</string>
+    <string name="member_block_confirm_title">Block %1$s?</string>
+    <string name="member_unblock_confirm_title">Unblock %1$s?</string>
+    <string name="member_block_confirm_message">They won\'t be able to join via your invites or send future requests.</string>
+    <string name="member_unblock_confirm_message">They\'ll be unblocked.</string>
+    <string name="member_blocked_badge">Blocked</string>
+
+    <string name="circle_settings_title">Circle settings</string>
+    <string name="circle_conflict_message">Someone else updated this Circle. Reload the latest version before saving.</string>
+    <string name="circle_reload_action">Reload latest</string>
+    <string name="circle_manage_invites">Manage invites</string>
+    <string name="circle_delete_action">Delete Circle</string>
+    <string name="circle_delete_confirm_title">Delete %1$s?</string>
+    <string name="circle_delete_confirm_message">This permanently deletes the Circle, memberships, invites, and shared activity. Type %1$s to confirm.</string>
+    <string name="circle_delete_confirm_input_label">Circle name</string>
 </resources>
