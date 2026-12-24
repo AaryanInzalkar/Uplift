@@ -1,8 +1,53 @@
 import { handleCorsPreflight, jsonResponse } from "../_shared/cors.ts";
 import { errorResponse, internalError, methodNotAllowed } from "../_shared/errors.ts";
+import {
+  createSupabaseDeliveryDbAdapter,
+  dispatchPendingTriggerCancelHints,
+  resolveFcmConfig,
+  type DispatchDependencies,
+} from "../_shared/fcm.ts";
 import { enforceRateLimit } from "../_shared/rate-limit.ts";
 import { isValidUuid } from "../_shared/storage-url.ts";
 import { createServiceClient, requireAuthenticatedUser } from "../_shared/supabase.ts";
+
+/**
+ * Post-commit best-effort FCM cancellation-hint hook for Stage 6 remote alarms
+ * transitioned to `cancel_requested` by `on_circle_member_deleted_check_alarm_permissions`.
+ * Never throws, never rolls back committed membership changes, never mutates `devices`,
+ * and never logs user/device identifiers.
+ *
+ * DEFERRED PHASE 7 NOTE (Option B):
+ * `dispatchPendingTriggerCancelHints` does not yet emit `fcm_token_revocation_recommended`
+ * audit events; integrate uniformly before Phase 7 live FCM activation.
+ */
+export async function dispatchCircleMemberCancelHintsBestEffort(
+  serviceClient: ReturnType<typeof createServiceClient>,
+  affectedUserId: string,
+  depsOverride?: DispatchDependencies,
+): Promise<{ attempted: number; dispatched: number; failed: number } | null> {
+  const deps: DispatchDependencies | null = depsOverride ?? (() => {
+    const fcmConfig = resolveFcmConfig();
+    if (!fcmConfig.ok) return null;
+    return {
+      config: fcmConfig,
+      db: createSupabaseDeliveryDbAdapter(serviceClient),
+    };
+  })();
+  if (!deps || !deps.config.ok) return null;
+
+  try {
+    return await dispatchPendingTriggerCancelHints(
+      serviceClient,
+      [affectedUserId],
+      deps,
+    );
+  } catch (dispatchErr) {
+    console.error("circle_members_cancel_hint_error", {
+      name: dispatchErr instanceof Error ? dispatchErr.name : "unknown",
+    });
+    return null;
+  }
+}
 
 function mapMemberRpcError(message: string): Response | null {
   switch (message) {
@@ -33,7 +78,7 @@ function mapMemberRpcError(message: string): Response | null {
   }
 }
 
-Deno.serve(async (req: Request) => {
+export async function handleCircleMembersRequest(req: Request): Promise<Response> {
   const preflight = handleCorsPreflight(req);
   if (preflight) return preflight;
 
@@ -133,6 +178,7 @@ Deno.serve(async (req: Request) => {
         console.error("remove_circle_member_error", { code: error.code });
         return internalError();
       }
+      await dispatchCircleMemberCancelHintsBestEffort(serviceClient, targetUserId);
       return jsonResponse({ removed: true, user_id: targetUserId });
     }
 
@@ -148,6 +194,7 @@ Deno.serve(async (req: Request) => {
         console.error("leave_circle_error", { code: error.code });
         return internalError();
       }
+      await dispatchCircleMemberCancelHintsBestEffort(serviceClient, auth.user.id);
       return jsonResponse({ left: true, circle_id: circleId });
     }
 
@@ -156,4 +203,8 @@ Deno.serve(async (req: Request) => {
     console.error("circle_members_unhandled", { name: err instanceof Error ? err.name : "unknown" });
     return internalError();
   }
-});
+}
+
+if (!Deno.env.get("UPLIFT_TEST_NO_SERVE")) {
+  Deno.serve(handleCircleMembersRequest);
+}
