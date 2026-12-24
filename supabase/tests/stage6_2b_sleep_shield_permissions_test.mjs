@@ -293,8 +293,21 @@ async function main() {
     const eligOk = await callFn("alarm-permissions", sender.token, { action: "check_eligibility", recipient_user_id: recip.id });
     assert.deepEqual(eligOk.json, { can_request: true, allow_recurring: false, max_days_ahead: 7 });
 
+    // Choose the next future 12:00 UTC occurrence (strictly > now + 5m, within 7 days)
+    // so the test never collides with the 22:00–07:00 UTC or 01:00–03:30 UTC quiet windows.
+    function nextFutureNoonUtcIso(minLeadMs = 5 * 60_000) {
+      const now = new Date();
+      const candidate = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 12, 0, 0, 0),
+      );
+      if (candidate.getTime() <= now.getTime() + minLeadMs) {
+        candidate.setUTCDate(candidate.getUTCDate() + 1);
+      }
+      return candidate.toISOString();
+    }
+
     // Create & schedule an alarm, then revoke permission -> verify cancel_requested + mock_sent delivery!
-    const schedTime = new Date(Date.now() + 2 * 3600_000).toISOString();
+    const schedTime = nextFutureNoonUtcIso();
     const alarm = await rpcService("request_remote_alarm_tx", {
       p_sender_id: sender.id, p_recipient_id: recip.id, p_scheduled_at: schedTime,
       p_timezone_id: "UTC", p_label: "Test", p_circle_id: circle.id,
