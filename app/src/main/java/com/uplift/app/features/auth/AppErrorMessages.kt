@@ -71,6 +71,40 @@ fun AppError.toUserMessage(): String = when (this) {
         "Couldn't schedule this alarm on your device. Please try again."
     AppError.ConfirmationWindowClosed ->
         "The confirmation window for this alarm has closed."
+    AppError.AlarmPermissionDenied ->
+        "You are not permitted to send a remote alarm to this person."
+    AppError.CircleRelationshipRequired ->
+        "You must share an active Circle to grant this permission."
+    AppError.DeviceRevokedOrInvalid ->
+        "This device is not authorized for this action."
+    AppError.DeviceNotAuthorizedForAlarm ->
+        "This device is not authorized for this alarm."
+    AppError.SleepShieldConflict ->
+        "This alarm cannot be scheduled due to the recipient's availability settings."
+    AppError.IdempotencyConflict ->
+        "This request key was already used with different details."
+    AppError.RecipientDeviceUnavailable ->
+        "The recipient does not currently have an available alarm device."
+    AppError.CancelLocked ->
+        "This alarm can no longer be cancelled by the sender."
+    AppError.GraceWindowActive ->
+        "This alarm is still within its recovery window."
+    AppError.AlarmExpiredFinal ->
+        "This alarm has already reached its final expired state."
+    AppError.ConfirmationRejected ->
+        "This wake-up confirmation could not be accepted."
+    AppError.InvalidStateTransition ->
+        "This action is not valid for the alarm's current state."
+    AppError.AlarmNotScheduled ->
+        "This alarm was not scheduled on this device."
+    AppError.QuietWindowNotFound ->
+        "Quiet window not found."
+    AppError.QuietWindowLimitReached ->
+        "You have reached the maximum number of quiet windows."
+    AppError.AlarmLeadTimeTooShort ->
+        "Alarm time must be at least 5 minutes in the future."
+    AppError.RecurringNotSupported ->
+        "Recurring remote alarms are not supported yet."
     is AppError.Validation -> message
     is AppError.Unknown -> message
 }

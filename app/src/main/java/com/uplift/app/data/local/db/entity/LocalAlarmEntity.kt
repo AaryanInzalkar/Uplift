@@ -16,6 +16,7 @@ import com.uplift.app.domain.model.SchedulingPrecision
     indices = [
         Index(value = ["owner_user_id", "enabled", "next_trigger_at_epoch_ms"]),
         Index(value = ["alarm_request_code"], unique = true),
+        Index(value = ["owner_user_id", "alarm_type", "requires_reconcile_before_ring"]),
     ],
 )
 data class LocalAlarmEntity(
@@ -72,6 +73,38 @@ data class LocalAlarmEntity(
     val createdAtEpochMs: Long,
     @ColumnInfo(name = "updated_at_epoch_ms")
     val updatedAtEpochMs: Long,
+    @ColumnInfo(name = "requested_by_user_id")
+    val requestedByUserId: String? = null,
+    @ColumnInfo(name = "remote_state_version", defaultValue = "0")
+    val remoteStateVersion: Int = 0,
+    @ColumnInfo(name = "server_status")
+    val serverStatus: String? = null,
+    @ColumnInfo(name = "migration_state", defaultValue = "'none'")
+    val migrationState: String = "none",
+    @ColumnInfo(name = "scheduled_device_id")
+    val scheduledDeviceId: String? = null,
+    @ColumnInfo(name = "request_expires_at_epoch_ms")
+    val requestExpiresAtEpochMs: Long? = null,
+    @ColumnInfo(name = "server_scheduled_at_epoch_ms")
+    val serverScheduledAtEpochMs: Long? = null,
+    /**
+     * Sole canonical, immutable (write-once) timestamp of the first confirmed OS alert dispatch
+     * (`ALERT_DISPATCHED`) for the PRIMARY occurrence. Never written at `TRIGGER_ACCEPTED`/
+     * `ALERT_STARTING`, and never overwritten on `SNOOZE`. Snooze occurrences read this
+     * canonical anchor through their parent [LocalAlarmEntity].
+     */
+    @ColumnInfo(name = "primary_triggered_at_epoch_ms")
+    val primaryTriggeredAtEpochMs: Long? = null,
+    @ColumnInfo(name = "requires_reconcile_before_ring", defaultValue = "0")
+    val requiresReconcileBeforeRing: Boolean = false,
+    @ColumnInfo(name = "last_reconciled_at_epoch_ms")
+    val lastReconciledAtEpochMs: Long? = null,
+    /**
+     * Privacy-redacted local cancel reason persisted on `cancel_requested`/`cancelled` for UI
+     * display. Never stores unredacted reverse-direction `user_blocked`; cleared on account cleanup.
+     */
+    @ColumnInfo(name = "cancel_reason")
+    val cancelReason: String? = null,
 ) {
     fun toDomain(): LocalAlarm = LocalAlarm(
         id = id,
@@ -103,6 +136,17 @@ data class LocalAlarmEntity(
             .getOrDefault(AlarmSyncStatus.LOCAL_ONLY),
         createdAtEpochMs = createdAtEpochMs,
         updatedAtEpochMs = updatedAtEpochMs,
+        requestedByUserId = requestedByUserId,
+        remoteStateVersion = remoteStateVersion,
+        serverStatus = serverStatus,
+        migrationState = migrationState,
+        scheduledDeviceId = scheduledDeviceId,
+        requestExpiresAtEpochMs = requestExpiresAtEpochMs,
+        serverScheduledAtEpochMs = serverScheduledAtEpochMs,
+        primaryTriggeredAtEpochMs = primaryTriggeredAtEpochMs,
+        requiresReconcileBeforeRing = requiresReconcileBeforeRing,
+        lastReconciledAtEpochMs = lastReconciledAtEpochMs,
+        cancelReason = cancelReason,
     )
 
     companion object {
@@ -133,6 +177,17 @@ data class LocalAlarmEntity(
             syncStatus = alarm.syncStatus.name,
             createdAtEpochMs = alarm.createdAtEpochMs,
             updatedAtEpochMs = alarm.updatedAtEpochMs,
+            requestedByUserId = alarm.requestedByUserId,
+            remoteStateVersion = alarm.remoteStateVersion,
+            serverStatus = alarm.serverStatus,
+            migrationState = alarm.migrationState,
+            scheduledDeviceId = alarm.scheduledDeviceId,
+            requestExpiresAtEpochMs = alarm.requestExpiresAtEpochMs,
+            serverScheduledAtEpochMs = alarm.serverScheduledAtEpochMs,
+            primaryTriggeredAtEpochMs = alarm.primaryTriggeredAtEpochMs,
+            requiresReconcileBeforeRing = alarm.requiresReconcileBeforeRing,
+            lastReconciledAtEpochMs = alarm.lastReconciledAtEpochMs,
+            cancelReason = alarm.cancelReason,
         )
     }
 }

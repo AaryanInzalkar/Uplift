@@ -115,7 +115,16 @@ class AlarmRequestExpiryPolicyTest {
         val expiresAt = now.plus(Duration.ofMinutes(15))
 
         assertTrue(AlarmRequestExpiryPolicy.canDeviceStillSchedule(now, scheduledAt, expiresAt, config))
-        assertTrue(AlarmRequestExpiryPolicy.canDeviceStillSchedule(expiresAt, scheduledAt, expiresAt, config))
+        assertTrue(
+            AlarmRequestExpiryPolicy.canDeviceStillSchedule(
+                expiresAt.minusMillis(1),
+                scheduledAt,
+                expiresAt,
+                config,
+            ),
+        )
+        // Strict '<' boundary matching backend is_remote_alarm_schedulable.
+        assertFalse(AlarmRequestExpiryPolicy.canDeviceStillSchedule(expiresAt, scheduledAt, expiresAt, config))
         assertFalse(
             AlarmRequestExpiryPolicy.canDeviceStillSchedule(
                 expiresAt.plusSeconds(1),

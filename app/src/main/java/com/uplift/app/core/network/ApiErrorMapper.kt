@@ -56,6 +56,44 @@ object ApiErrorMapper {
             "CIRCLE_LIMIT_REACHED" -> AppError.CircleLimitReached
             "MEMBER_LIMIT_REACHED" -> AppError.MemberLimitReached
             "ACTIVE_INVITE_LIMIT_REACHED" -> AppError.ActiveInviteLimitReached
+            // Stage 6: Remote Alarms & Sleep Shield
+            "ALARM_PERMISSION_DENIED" -> AppError.AlarmPermissionDenied
+            "CIRCLE_RELATIONSHIP_REQUIRED" -> AppError.CircleRelationshipRequired
+            "DEVICE_REVOKED_OR_INVALID" -> AppError.DeviceRevokedOrInvalid
+            "DEVICE_NOT_AUTHORIZED_FOR_ALARM" -> AppError.DeviceNotAuthorizedForAlarm
+            "ALARM_NOT_FOUND" -> AppError.AlarmNotFound
+            "QUIET_WINDOW_NOT_FOUND" -> AppError.QuietWindowNotFound
+            "SLEEP_SHIELD_CONFLICT" -> AppError.SleepShieldConflict
+            "IDEMPOTENCY_CONFLICT" -> AppError.IdempotencyConflict
+            "RECIPIENT_DEVICE_UNAVAILABLE" -> AppError.RecipientDeviceUnavailable
+            "CANCEL_LOCKED" -> AppError.CancelLocked
+            "GRACE_WINDOW_ACTIVE" -> AppError.GraceWindowActive
+            "ALARM_EXPIRED_FINAL" -> AppError.AlarmExpiredFinal
+            "CONFIRMATION_REJECTED" -> AppError.ConfirmationRejected
+            "INVALID_STATE_TRANSITION" -> AppError.InvalidStateTransition
+            "ALARM_NOT_SCHEDULED" -> AppError.AlarmNotScheduled
+            "QUIET_WINDOW_LIMIT_REACHED" -> AppError.QuietWindowLimitReached
+            "ALARM_LEAD_TIME_TOO_SHORT" -> AppError.AlarmLeadTimeTooShort
+            "RECURRING_NOT_SUPPORTED" -> AppError.RecurringNotSupported
+            "EXACT_ALARM_REQUIRED" -> AppError.ExactAlarmPermissionRequired
+            "INVALID_REQUEST" -> AppError.Validation("The request is invalid.")
+            "INVALID_LABEL" -> AppError.Validation("Alarm label must be 100 characters or fewer.")
+            "INVALID_SCHEDULE_TIME" -> AppError.Validation("A valid scheduled time is required.")
+            "INVALID_TIMEZONE" -> AppError.Validation("A valid IANA timezone identifier is required.")
+            "INVALID_LIMIT" -> AppError.Validation("The requested limit value is out of range.")
+            "INVALID_INTERVAL" -> AppError.Validation("The requested interval value is out of range.")
+            "INVALID_HORIZON" -> AppError.Validation("The requested scheduling horizon is out of range.")
+            "INVALID_CONFIRMATION_METHOD" -> AppError.Validation("Unsupported wake-up confirmation method.")
+            "INVALID_FOLLOW_UP_DELAY" -> AppError.Validation("Follow-up delay must be between 1 and 60 minutes.")
+            "INVALID_QUIET_WINDOW" -> AppError.Validation("Quiet window start and end times must differ.")
+            "INVALID_QUIET_WINDOW_DAYS" -> AppError.Validation("Select at least one valid day of the week.")
+            "INVALID_QUIET_WINDOW_LABEL" -> AppError.Validation("Quiet window label must be 60 characters or fewer.")
+            "INVALID_PERMISSION_TARGET" -> AppError.Validation("Choose another valid user.")
+            "INVALID_FAILURE_REASON" -> AppError.Validation("Unsupported scheduling failure reason.")
+            "INVALID_EVENT_TYPE" -> AppError.Validation("Unsupported alarm event type.")
+            "INVALID_UNCONFIRMED_REASON" -> AppError.Validation("Unsupported unconfirmed reason.")
+            "INVALID_TIMESTAMP" -> AppError.Validation("The provided timestamp is outside the valid range.")
+            "TOO_MANY_ALARM_IDS" -> AppError.Validation("Too many alarm IDs provided in a single reconciliation request.")
             else -> when (statusCode) {
                 401 -> AppError.Unauthorized
                 403 -> AppError.InsufficientCirclePermission

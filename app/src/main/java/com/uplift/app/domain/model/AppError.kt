@@ -39,6 +39,24 @@ sealed interface AppError {
     data object ExactAlarmPermissionRequired : AppError
     data object AlarmSchedulingFailed : AppError
     data object ConfirmationWindowClosed : AppError
+    // Stage 6: Remote Alarms & Sleep Shield
+    data object AlarmPermissionDenied : AppError
+    data object CircleRelationshipRequired : AppError
+    data object DeviceRevokedOrInvalid : AppError
+    data object DeviceNotAuthorizedForAlarm : AppError
+    data object SleepShieldConflict : AppError
+    data object IdempotencyConflict : AppError
+    data object RecipientDeviceUnavailable : AppError
+    data object CancelLocked : AppError
+    data object GraceWindowActive : AppError
+    data object AlarmExpiredFinal : AppError
+    data object ConfirmationRejected : AppError
+    data object InvalidStateTransition : AppError
+    data object AlarmNotScheduled : AppError
+    data object QuietWindowNotFound : AppError
+    data object QuietWindowLimitReached : AppError
+    data object AlarmLeadTimeTooShort : AppError
+    data object RecurringNotSupported : AppError
     data class Validation(val message: String) : AppError
     data class Unknown(val message: String = "Something went wrong. Please try again.") : AppError
 }

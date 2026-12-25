@@ -121,4 +121,61 @@ interface LocalAlarmDao {
 
     @Query("SELECT COUNT(*) FROM alarm_instances")
     suspend fun countAllInstances(): Int
+
+    // --- Stage 6: Remote alarm & latest-occurrence queries ---
+
+    @Query(
+        """
+        SELECT * FROM alarm_instances
+        WHERE alarm_id = :alarmId
+        ORDER BY created_at_epoch_ms DESC
+        LIMIT 1
+        """,
+    )
+    suspend fun getLatestInstance(alarmId: String): AlarmInstanceEntity?
+
+    @Query(
+        """
+        SELECT * FROM alarm_instances
+        WHERE alarm_id = :alarmId
+          AND instance_kind = 'PRIMARY'
+        ORDER BY created_at_epoch_ms DESC
+        LIMIT 1
+        """,
+    )
+    suspend fun getLatestPrimaryInstance(alarmId: String): AlarmInstanceEntity?
+
+    @Query(
+        """
+        SELECT * FROM local_alarms
+        WHERE owner_user_id = :ownerUserId
+          AND alarm_type = 'REMOTE'
+        """,
+    )
+    suspend fun getRemoteAlarmsForUser(ownerUserId: String): List<LocalAlarmEntity>
+
+    @Query(
+        """
+        UPDATE local_alarms
+        SET requires_reconcile_before_ring = 1
+        WHERE owner_user_id = :ownerUserId
+          AND alarm_type = 'REMOTE'
+        """,
+    )
+    suspend fun markAllRemoteAlarmsRequireReconcile(ownerUserId: String): Int
+
+    @Query(
+        """
+        SELECT la.* FROM local_alarms la
+        WHERE la.owner_user_id = :ownerUserId
+          AND la.alarm_type = 'REMOTE'
+          AND (
+              SELECT ai.state FROM alarm_instances ai
+              WHERE ai.alarm_id = la.id
+              ORDER BY ai.created_at_epoch_ms DESC
+              LIMIT 1
+          ) = 'SNOOZED'
+        """,
+    )
+    suspend fun getActiveSnoozedRemoteAlarms(ownerUserId: String): List<LocalAlarmEntity>
 }

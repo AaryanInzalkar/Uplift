@@ -10,6 +10,8 @@ import com.uplift.app.domain.model.AlarmInstanceKind
 import com.uplift.app.domain.model.AlarmInstanceState
 import com.uplift.app.domain.model.AlarmOccurrenceInstance
 import com.uplift.app.domain.model.AlarmResolutionReason
+import com.uplift.app.domain.model.AlarmTriggerEvidence
+import com.uplift.app.domain.model.InstanceServerSyncState
 
 @Entity(
     tableName = "alarm_instances",
@@ -62,6 +64,10 @@ data class AlarmInstanceEntity(
     val confirmationDeadlineEpochMs: Long?,
     @ColumnInfo(name = "created_at_epoch_ms")
     val createdAtEpochMs: Long,
+    @ColumnInfo(name = "trigger_evidence", defaultValue = "'NONE'")
+    val triggerEvidence: String = AlarmTriggerEvidence.NONE.name,
+    @ColumnInfo(name = "server_sync_state", defaultValue = "'LOCAL_ONLY'")
+    val serverSyncState: String = InstanceServerSyncState.LOCAL_ONLY.name,
 ) {
     fun toDomain(): AlarmOccurrenceInstance = AlarmOccurrenceInstance(
         id = id,
@@ -85,6 +91,10 @@ data class AlarmInstanceEntity(
         confirmedAtEpochMs = confirmedAtEpochMs,
         confirmationDeadlineEpochMs = confirmationDeadlineEpochMs,
         createdAtEpochMs = createdAtEpochMs,
+        triggerEvidence = runCatching { AlarmTriggerEvidence.valueOf(triggerEvidence) }
+            .getOrDefault(AlarmTriggerEvidence.NONE),
+        serverSyncState = runCatching { InstanceServerSyncState.valueOf(serverSyncState) }
+            .getOrDefault(InstanceServerSyncState.LOCAL_ONLY),
     )
 
     companion object {
@@ -106,6 +116,8 @@ data class AlarmInstanceEntity(
             confirmedAtEpochMs = instance.confirmedAtEpochMs,
             confirmationDeadlineEpochMs = instance.confirmationDeadlineEpochMs,
             createdAtEpochMs = instance.createdAtEpochMs,
+            triggerEvidence = instance.triggerEvidence.name,
+            serverSyncState = instance.serverSyncState.name,
         )
     }
 }

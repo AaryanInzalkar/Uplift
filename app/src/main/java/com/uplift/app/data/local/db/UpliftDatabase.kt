@@ -6,13 +6,17 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.uplift.app.data.local.db.dao.CachedCircleDao
 import com.uplift.app.data.local.db.dao.CachedProfileDao
+import com.uplift.app.data.local.db.dao.FcmDeliveryDedupDao
 import com.uplift.app.data.local.db.dao.LocalAlarmDao
+import com.uplift.app.data.local.db.dao.RemoteAlarmOutboxDao
 import com.uplift.app.data.local.db.entity.AlarmInstanceEntity
 import com.uplift.app.data.local.db.entity.CachedCircleActivityEntity
 import com.uplift.app.data.local.db.entity.CachedCircleEntity
 import com.uplift.app.data.local.db.entity.CachedCircleMemberEntity
 import com.uplift.app.data.local.db.entity.CachedProfileEntity
+import com.uplift.app.data.local.db.entity.FcmDeliveryDedupEntity
 import com.uplift.app.data.local.db.entity.LocalAlarmEntity
+import com.uplift.app.data.local.db.entity.RemoteAlarmOutboxEntity
 
 /**
  * Primary local Room database for Uplift.
@@ -20,6 +24,7 @@ import com.uplift.app.data.local.db.entity.LocalAlarmEntity
  * - v2: Stage 3 [CachedProfileEntity]
  * - v3: Stage 4 [CachedCircleEntity], [CachedCircleMemberEntity], [CachedCircleActivityEntity]
  * - v4: Stage 5 [LocalAlarmEntity], [AlarmInstanceEntity]
+ * - v5: Stage 6 remote alarm metadata, WAL `trigger_evidence`, `server_sync_state`, [RemoteAlarmOutboxEntity], [FcmDeliveryDedupEntity]
  */
 @Database(
     entities = [
@@ -30,8 +35,10 @@ import com.uplift.app.data.local.db.entity.LocalAlarmEntity
         CachedCircleActivityEntity::class,
         LocalAlarmEntity::class,
         AlarmInstanceEntity::class,
+        RemoteAlarmOutboxEntity::class,
+        FcmDeliveryDedupEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = true,
 )
 abstract class UpliftDatabase : RoomDatabase() {
@@ -40,6 +47,8 @@ abstract class UpliftDatabase : RoomDatabase() {
     abstract fun cachedProfileDao(): CachedProfileDao
     abstract fun cachedCircleDao(): CachedCircleDao
     abstract fun localAlarmDao(): LocalAlarmDao
+    abstract fun remoteAlarmOutboxDao(): RemoteAlarmOutboxDao
+    abstract fun fcmDeliveryDedupDao(): FcmDeliveryDedupDao
 
     companion object {
         const val DATABASE_NAME = "uplift.db"
@@ -195,6 +204,82 @@ abstract class UpliftDatabase : RoomDatabase() {
                 )
                 db.execSQL(
                     "CREATE INDEX IF NOT EXISTS `index_alarm_instances_owner_user_id_state` ON `alarm_instances` (`owner_user_id`, `state`)",
+                )
+            }
+        }
+
+        val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `local_alarms` ADD COLUMN `requested_by_user_id` TEXT")
+                db.execSQL("ALTER TABLE `local_alarms` ADD COLUMN `remote_state_version` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `local_alarms` ADD COLUMN `server_status` TEXT")
+                db.execSQL("ALTER TABLE `local_alarms` ADD COLUMN `migration_state` TEXT NOT NULL DEFAULT 'none'")
+                db.execSQL("ALTER TABLE `local_alarms` ADD COLUMN `scheduled_device_id` TEXT")
+                db.execSQL("ALTER TABLE `local_alarms` ADD COLUMN `request_expires_at_epoch_ms` INTEGER")
+                db.execSQL("ALTER TABLE `local_alarms` ADD COLUMN `server_scheduled_at_epoch_ms` INTEGER")
+                db.execSQL("ALTER TABLE `local_alarms` ADD COLUMN `primary_triggered_at_epoch_ms` INTEGER")
+                db.execSQL("ALTER TABLE `local_alarms` ADD COLUMN `requires_reconcile_before_ring` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `local_alarms` ADD COLUMN `last_reconciled_at_epoch_ms` INTEGER")
+                db.execSQL("ALTER TABLE `local_alarms` ADD COLUMN `cancel_reason` TEXT")
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_local_alarms_owner_user_id_alarm_type_requires_reconcile_before_ring` ON `local_alarms` (`owner_user_id`, `alarm_type`, `requires_reconcile_before_ring`)",
+                )
+
+                db.execSQL("ALTER TABLE `alarm_instances` ADD COLUMN `trigger_evidence` TEXT NOT NULL DEFAULT 'NONE'")
+                db.execSQL("ALTER TABLE `alarm_instances` ADD COLUMN `server_sync_state` TEXT NOT NULL DEFAULT 'LOCAL_ONLY'")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `remote_alarm_outbox` (
+                        `id` TEXT NOT NULL,
+                        `owner_user_id` TEXT NOT NULL,
+                        `alarm_id` TEXT NOT NULL,
+                        `dedup_key` TEXT NOT NULL,
+                        `action_type` TEXT NOT NULL,
+                        `payload_json` TEXT NOT NULL,
+                        `status` TEXT NOT NULL DEFAULT 'PENDING',
+                        `attempt_count` INTEGER NOT NULL DEFAULT 0,
+                        `next_attempt_at_epoch_ms` INTEGER NOT NULL,
+                        `last_error_code` TEXT,
+                        `created_at_epoch_ms` INTEGER NOT NULL,
+                        `updated_at_epoch_ms` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_remote_alarm_outbox_owner_user_id_dedup_key` ON `remote_alarm_outbox` (`owner_user_id`, `dedup_key`)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_remote_alarm_outbox_owner_user_id_status_next_attempt_at_epoch_ms` ON `remote_alarm_outbox` (`owner_user_id`, `status`, `next_attempt_at_epoch_ms`)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_remote_alarm_outbox_alarm_id_status` ON `remote_alarm_outbox` (`alarm_id`, `status`)",
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `fcm_delivery_dedup` (
+                        `dedup_key` TEXT NOT NULL,
+                        `delivery_id` TEXT NOT NULL,
+                        `owner_user_id` TEXT NOT NULL,
+                        `alarm_id` TEXT NOT NULL,
+                        `message_type` TEXT NOT NULL,
+                        `state_version` INTEGER NOT NULL,
+                        `received_at_epoch_ms` INTEGER NOT NULL,
+                        `expires_at_epoch_ms` INTEGER NOT NULL,
+                        PRIMARY KEY(`dedup_key`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_fcm_delivery_dedup_expires_at_epoch_ms` ON `fcm_delivery_dedup` (`expires_at_epoch_ms`)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_fcm_delivery_dedup_owner_user_id_received_at_epoch_ms` ON `fcm_delivery_dedup` (`owner_user_id`, `received_at_epoch_ms`)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_fcm_delivery_dedup_alarm_id` ON `fcm_delivery_dedup` (`alarm_id`)",
                 )
             }
         }

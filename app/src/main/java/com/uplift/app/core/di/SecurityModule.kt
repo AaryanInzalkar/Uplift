@@ -12,11 +12,14 @@ import com.uplift.app.core.notifications.MockFcmTokenProvider
 import com.uplift.app.core.security.AccountCleanupStage
 import com.uplift.app.core.security.AccountTransitionBarrier
 import com.uplift.app.core.security.BarrierStateStore
+import com.uplift.app.core.security.DeviceIdentityStore
 import com.uplift.app.core.security.EncryptedSessionManager
 import com.uplift.app.core.security.SharedPrefsBarrierStateStore
+import com.uplift.app.core.security.SharedPrefsDeviceIdentityStore
 import com.uplift.app.data.local.db.UpliftDatabase
 import com.uplift.app.domain.repository.CircleRepository
 import com.uplift.app.platform.alarm.AlarmAccountCleanupHook
+import com.uplift.app.platform.alarm.RemoteAlarmStateLockManager
 import dagger.Binds
 import dagger.Module
 import dagger.Provides
@@ -44,6 +47,12 @@ abstract class SecurityBindingsModule {
     abstract fun bindFcmTokenProvider(
         impl: MockFcmTokenProvider,
     ): FcmTokenProvider
+
+    @Binds
+    @Singleton
+    abstract fun bindDeviceIdentityStore(
+        impl: SharedPrefsDeviceIdentityStore,
+    ): DeviceIdentityStore
 }
 
 @Module
@@ -60,6 +69,8 @@ object SecurityModule {
         supabaseClientProvider: SupabaseClientProvider,
         circleRepositoryProvider: Provider<CircleRepository>,
         alarmCleanupHookProvider: Provider<AlarmAccountCleanupHook>,
+        remoteAlarmStateLockManager: RemoteAlarmStateLockManager,
+        deviceIdentityStore: DeviceIdentityStore,
         database: UpliftDatabase,
         userDataStore: DataStore<Preferences>,
     ): AccountTransitionBarrier = AccountTransitionBarrier(
@@ -85,29 +96,41 @@ object SecurityModule {
             },
             AccountCleanupStage.CLEAR_ROOM_DB to {
                 withContext(Dispatchers.IO) {
-                    database.clearAllTables()
-                    check(database.cachedProfileDao().countAll() == 0) {
-                        "Room cached_profiles was not cleared."
-                    }
-                    check(database.cachedCircleDao().countAllCircles() == 0) {
-                        "Room cached_circles was not cleared."
-                    }
-                    check(database.cachedCircleDao().countAllMembers() == 0) {
-                        "Room cached_circle_members was not cleared."
-                    }
-                    check(database.cachedCircleDao().countAllActivities() == 0) {
-                        "Room cached_circle_activities was not cleared."
-                    }
-                    check(database.localAlarmDao().countAllAlarms() == 0) {
-                        "Room local_alarms was not cleared."
-                    }
-                    check(database.localAlarmDao().countAllInstances() == 0) {
-                        "Room alarm_instances was not cleared."
+                    remoteAlarmStateLockManager.withExclusiveCleanupLock {
+                        database.clearAllTables()
+                        check(database.cachedProfileDao().countAll() == 0) {
+                            "Room cached_profiles was not cleared."
+                        }
+                        check(database.cachedCircleDao().countAllCircles() == 0) {
+                            "Room cached_circles was not cleared."
+                        }
+                        check(database.cachedCircleDao().countAllMembers() == 0) {
+                            "Room cached_circle_members was not cleared."
+                        }
+                        check(database.cachedCircleDao().countAllActivities() == 0) {
+                            "Room cached_circle_activities was not cleared."
+                        }
+                        check(database.localAlarmDao().countAllAlarms() == 0) {
+                            "Room local_alarms was not cleared."
+                        }
+                        check(database.localAlarmDao().countAllInstances() == 0) {
+                            "Room alarm_instances was not cleared."
+                        }
+                        check(database.remoteAlarmOutboxDao().countAll() == 0) {
+                            "Room remote_alarm_outbox was not cleared."
+                        }
+                        check(database.fcmDeliveryDedupDao().countAll() == 0) {
+                            "Room fcm_delivery_dedup was not cleared."
+                        }
                     }
                 }
             },
             AccountCleanupStage.CLEAR_USER_DATASTORE to {
                 userDataStore.edit { it.clear() }
+                val cleared = deviceIdentityStore.clear()
+                check(cleared && deviceIdentityStore.getIdentity() == null) {
+                    "DeviceIdentityStore was not cleared."
+                }
             },
             AccountCleanupStage.CLEAR_LOCAL_FILES to {
                 withContext(Dispatchers.IO) {

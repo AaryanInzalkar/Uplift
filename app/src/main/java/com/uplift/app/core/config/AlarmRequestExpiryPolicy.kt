@@ -74,6 +74,6 @@ object AlarmRequestExpiryPolicy {
         val safetyDeadline = scheduledAt.minus(
             Duration.ofMinutes(config.minSchedulingSafetyBufferMinutes),
         )
-        return !now.isAfter(requestExpiresAt) && now.isBefore(safetyDeadline)
+        return now.isBefore(requestExpiresAt) && now.isBefore(safetyDeadline)
     }
 }

@@ -9,7 +9,9 @@ import com.uplift.app.data.local.db.AppMetadataDao
 import com.uplift.app.data.local.db.UpliftDatabase
 import com.uplift.app.data.local.db.dao.CachedCircleDao
 import com.uplift.app.data.local.db.dao.CachedProfileDao
+import com.uplift.app.data.local.db.dao.FcmDeliveryDedupDao
 import com.uplift.app.data.local.db.dao.LocalAlarmDao
+import com.uplift.app.data.local.db.dao.RemoteAlarmOutboxDao
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -43,6 +45,7 @@ object DatabaseModule {
             UpliftDatabase.MIGRATION_1_2,
             UpliftDatabase.MIGRATION_2_3,
             UpliftDatabase.MIGRATION_3_4,
+            UpliftDatabase.MIGRATION_4_5,
         )
         .build()
 
@@ -61,6 +64,14 @@ object DatabaseModule {
     @Provides
     fun provideLocalAlarmDao(database: UpliftDatabase): LocalAlarmDao =
         database.localAlarmDao()
+
+    @Provides
+    fun provideRemoteAlarmOutboxDao(database: UpliftDatabase): RemoteAlarmOutboxDao =
+        database.remoteAlarmOutboxDao()
+
+    @Provides
+    fun provideFcmDeliveryDedupDao(database: UpliftDatabase): FcmDeliveryDedupDao =
+        database.fcmDeliveryDedupDao()
 
     @Provides
     @Singleton

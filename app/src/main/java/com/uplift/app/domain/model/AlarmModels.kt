@@ -67,6 +67,28 @@ enum class AlarmSyncStatus {
 }
 
 /**
+ * Write-ahead local trigger evidence for remote alarms.
+ * Records OS API acceptance state only; never proves human perception.
+ */
+enum class AlarmTriggerEvidence {
+    NONE,
+    TRIGGER_ACCEPTED,
+    ALERT_STARTING,
+    ALERT_DISPATCHED,
+}
+
+/**
+ * Per-occurrence remote synchronization state for alarm instances.
+ * Preserves local wake-up confirmation durably even if server rejects past the 15-min window.
+ */
+enum class InstanceServerSyncState {
+    LOCAL_ONLY,
+    PENDING_SYNC,
+    SYNCED,
+    REJECTED_WINDOW_CLOSED,
+}
+
+/**
  * Bitmask representation for weekly repeat days (`Mon=1 .. Sun=64`; `0` = one-shot).
  */
 object AlarmRepeatMask {
@@ -140,6 +162,27 @@ data class LocalAlarm(
     val syncStatus: AlarmSyncStatus = AlarmSyncStatus.LOCAL_ONLY,
     val createdAtEpochMs: Long,
     val updatedAtEpochMs: Long,
+    val requestedByUserId: String? = null,
+    val remoteStateVersion: Int = 0,
+    val serverStatus: String? = null,
+    val migrationState: String = "none",
+    val scheduledDeviceId: String? = null,
+    val requestExpiresAtEpochMs: Long? = null,
+    val serverScheduledAtEpochMs: Long? = null,
+    /**
+     * Sole canonical, immutable (write-once) timestamp of the first confirmed OS alert dispatch
+     * (`ALERT_DISPATCHED`) for the PRIMARY occurrence. Never written at `TRIGGER_ACCEPTED`/
+     * `ALERT_STARTING`, and never overwritten on `SNOOZE`. Snooze occurrences read this
+     * canonical anchor through their parent [LocalAlarm].
+     */
+    val primaryTriggeredAtEpochMs: Long? = null,
+    val requiresReconcileBeforeRing: Boolean = false,
+    val lastReconciledAtEpochMs: Long? = null,
+    /**
+     * Privacy-redacted local cancel reason persisted on `cancel_requested`/`cancelled` for UI
+     * display. Never stores unredacted reverse-direction `user_blocked`; cleared on account cleanup.
+     */
+    val cancelReason: String? = null,
 ) {
     val isRecurring: Boolean get() = AlarmRepeatMask.isRecurring(repeatDaysMask)
     val repeatDays: Set<DayOfWeek> get() = AlarmRepeatMask.toDays(repeatDaysMask)
@@ -163,6 +206,8 @@ data class AlarmOccurrenceInstance(
     val confirmedAtEpochMs: Long? = null,
     val confirmationDeadlineEpochMs: Long? = null,
     val createdAtEpochMs: Long,
+    val triggerEvidence: AlarmTriggerEvidence = AlarmTriggerEvidence.NONE,
+    val serverSyncState: InstanceServerSyncState = InstanceServerSyncState.LOCAL_ONLY,
 ) {
     fun canConfirmAt(nowEpochMs: Long): Boolean = when (state) {
         AlarmInstanceState.RINGING -> true
