@@ -96,3 +96,10 @@ data class RegisterDeviceResponseDto(
     @SerialName("updated_at")
     val updatedAt: String,
 )
+
+@Serializable
+data class RevokeDeviceResponseDto(
+    val revoked: Boolean,
+    @SerialName("revoked_count")
+    val revokedCount: Int = 0,
+)

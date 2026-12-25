@@ -2,6 +2,14 @@ package com.uplift.app.core.network
 
 import com.uplift.app.domain.model.AppError
 import com.uplift.app.features.auth.toUserMessage
+import io.github.jan.supabase.exceptions.BadRequestRestException
+import io.github.jan.supabase.exceptions.NotFoundRestException
+import io.github.jan.supabase.exceptions.RestException
+import io.github.jan.supabase.exceptions.UnauthorizedRestException
+import io.ktor.client.statement.HttpResponse
+import io.mockk.every
+import io.mockk.mockk
+import io.ktor.http.HttpStatusCode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -134,5 +142,138 @@ class ApiErrorMapperTest {
         )
         assertTrue(unknown is AppError.Unknown)
         assertFalse("DELIVERY_CLAIM_CONFLICT" in unknown.toUserMessage())
+    }
+
+    @Test
+    fun mapEdgeErrorBody_mapsStage6EnvelopeAndUserNotFoundCodes() {
+        assertEquals(
+            AppError.UserNotFound,
+            ApiErrorMapper.mapEdgeErrorBody(404, """{"error":{"code":"USER_NOT_FOUND","message":"User not found."}}"""),
+        )
+        assertTrue(AppError.UserNotFound.toUserMessage().isNotBlank())
+
+        for (code in listOf("INVALID_ACTION", "INVALID_JSON", "VALIDATION_ERROR", "UNSUPPORTED_MEDIA_TYPE", "PAYLOAD_TOO_LARGE")) {
+            val mapped = ApiErrorMapper.mapEdgeErrorBody(
+                400,
+                """{"error":{"code":"$code","message":"internal_debug_info"}}""",
+            )
+            assertTrue("Expected Validation for $code", mapped is AppError.Validation)
+            assertFalse("internal_debug_info" in mapped.toUserMessage())
+        }
+
+        val unavailable = ApiErrorMapper.mapEdgeErrorBody(
+            503,
+            """{"error":{"code":"SERVICE_UNAVAILABLE","message":"rate rpc down"}}""",
+        )
+        assertTrue(unavailable is AppError.Unknown)
+        assertFalse("rate rpc down" in unavailable.toUserMessage())
+    }
+
+    @Test
+    fun map_handlesThrownRestExceptionWithJsonInErrorOrDescription() {
+        fun mockResponse(status: HttpStatusCode): HttpResponse =
+            mockk(relaxed = true) { every { this@mockk.status } returns status }
+
+        val deviceRevoked = UnauthorizedRestException(
+            error = """{"error":{"code":"DEVICE_REVOKED_OR_INVALID","message":"secret SQL"}}""",
+            response = mockResponse(HttpStatusCode.Forbidden),
+        )
+        assertEquals(AppError.DeviceRevokedOrInvalid, ApiErrorMapper.map(deviceRevoked))
+
+        val sleepShieldConflict = UnauthorizedRestException(
+            error = """{"error":{"code":"SLEEP_SHIELD_CONFLICT","message":"quiet window 22:00"}}""",
+            response = mockResponse(HttpStatusCode.Conflict),
+        )
+        assertEquals(AppError.SleepShieldConflict, ApiErrorMapper.map(sleepShieldConflict))
+        assertFalse("quiet window" in ApiErrorMapper.map(sleepShieldConflict).toUserMessage())
+
+        val cancelLocked = UnauthorizedRestException(
+            error = """{"error":{"code":"CANCEL_LOCKED","message":"too late"}}""",
+            response = mockResponse(HttpStatusCode.Conflict),
+        )
+        assertEquals(AppError.CancelLocked, ApiErrorMapper.map(cancelLocked))
+
+        val alarmNotFound = NotFoundRestException(
+            error = """{"error":{"code":"ALARM_NOT_FOUND","message":"not found"}}""",
+            response = mockResponse(HttpStatusCode.NotFound),
+        )
+        assertEquals(AppError.AlarmNotFound, ApiErrorMapper.map(alarmNotFound))
+
+        val userNotFound = NotFoundRestException(
+            error = """{"error":{"code":"USER_NOT_FOUND","message":"missing"}}""",
+            response = mockResponse(HttpStatusCode.NotFound),
+        )
+        assertEquals(AppError.UserNotFound, ApiErrorMapper.map(userNotFound))
+
+        val invalidAction = BadRequestRestException(
+            error = """{"error":{"code":"INVALID_ACTION","message":"bad action"}}""",
+            response = mockResponse(HttpStatusCode.BadRequest),
+        )
+        assertTrue(ApiErrorMapper.map(invalidAction) is AppError.Validation)
+
+        val rateLimited = UnauthorizedRestException(
+            error = """{"error":{"code":"RATE_LIMITED","message":"slow down"}}""",
+            response = mockResponse(HttpStatusCode.TooManyRequests),
+        )
+        assertEquals(AppError.RateLimited, ApiErrorMapper.map(rateLimited))
+
+        val descriptionFallback = RestException(
+            error = "Error",
+            description = """{"error":{"code":"INVALID_JSON","message":"bad json"}}""",
+            response = mockResponse(HttpStatusCode.BadRequest),
+        )
+        assertTrue(ApiErrorMapper.map(descriptionFallback) is AppError.Validation)
+
+        val usernameConflict = RestException(
+            error = "Conflict",
+            description = """{"code":"23505","message":"duplicate key value violates unique constraint profiles_username_lower_unique"}""",
+            response = mockResponse(HttpStatusCode.Conflict),
+        )
+        assertEquals(AppError.UsernameTaken, ApiErrorMapper.map(usernameConflict))
+    }
+
+    @Test
+    fun mapEdgeErrorBody_rejectsNullNonStringBlankAndMalformedCodesSafely() {
+        val badBodies = listOf(
+            """{"error":{"code":null,"message":"secret"}}""",
+            """{"error":{"code":404,"message":"secret"}}""",
+            """{"error":{"code":true,"message":"secret"}}""",
+            """{"error":{"code":{},"message":"secret"}}""",
+            """{"error":{"code":[],"message":"secret"}}""",
+            """{"error":{"code":"   ","message":"secret"}}""",
+            """{"error":{"message":"secret"}}""",
+            """{"error":"boom"}""",
+            """[]""",
+            """{not-json""",
+        )
+        for (body in badBodies) {
+            val mapped = ApiErrorMapper.mapEdgeErrorBody(500, body)
+            assertTrue("Expected Unknown for body=$body, got=$mapped", mapped is AppError.Unknown)
+            assertFalse("secret" in mapped.toUserMessage())
+        }
+
+        // JsonNull in description must NOT short-circuit before reading a real code from error.error.
+        val response = mockk<HttpResponse>(relaxed = true) {
+            every { status } returns HttpStatusCode.Forbidden
+        }
+        val nullDescRealError = RestException(
+            error = """{"error":{"code":"DEVICE_REVOKED_OR_INVALID","message":"denied"}}""",
+            description = """{"error":{"code":null,"message":"placeholder"}}""",
+            response = response,
+        )
+        assertEquals(AppError.DeviceRevokedOrInvalid, ApiErrorMapper.map(nullDescRealError))
+
+        // Non-string code in description with 404 must NOT turn into literal "null" or leak secrets.
+        val notFoundResponse = mockk<HttpResponse>(relaxed = true) {
+            every { status } returns HttpStatusCode.NotFound
+        }
+        val numericCode404 = RestException(
+            error = """{"error":{"code":12345,"message":"internal detail"}}""",
+            description = null,
+            response = notFoundResponse,
+        )
+        val mapped404 = ApiErrorMapper.map(numericCode404)
+        assertTrue(mapped404 is AppError.Unknown)
+        assertFalse("internal detail" in mapped404.toUserMessage())
     }
 }

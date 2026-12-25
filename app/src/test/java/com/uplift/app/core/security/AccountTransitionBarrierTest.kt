@@ -1,5 +1,10 @@
 package com.uplift.app.core.security
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -8,6 +13,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class AccountTransitionBarrierTest {
 
     private class InMemoryBarrierStore(
@@ -201,5 +207,163 @@ class AccountTransitionBarrierTest {
         val result = barrier.beginLogoutAndCleanup { remoteCalled = true }
         assertTrue(result is BarrierResult.Blocked)
         assertFalse(remoteCalled)
+    }
+
+    @Test
+    fun concurrentEnsureReadyForAccountDuringLogoutRevoke_withPreviousUserNull_cannotOverwriteDirtyFlagOrCompleteEarly() = runTest {
+        val store = InMemoryBarrierStore(isCleanupInProgress = false, lastActiveUserId = null)
+        val revokeStarted = CompletableDeferred<Unit>()
+        val allowRevokeFinish = CompletableDeferred<Unit>()
+        val executed = mutableListOf<AccountCleanupStage>()
+        val barrier = AccountTransitionBarrier(
+            stateStore = store,
+            stageRunners = AccountCleanupStage.entries.associateWith { stage ->
+                { executed += stage }
+            },
+        )
+
+        val logoutJob = async {
+            barrier.beginLogoutAndCleanup {
+                revokeStarted.complete(Unit)
+                allowRevokeFinish.await()
+            }
+        }
+        revokeStarted.await()
+        assertTrue(store.isCleanupInProgress)
+        assertNull(store.lastActiveUserId)
+
+        val ensureResult = barrier.ensureReadyForAccount("user-a")
+        assertTrue("ensureReadyForAccount must block while logout revoke is pending", ensureResult is BarrierResult.Blocked)
+        assertTrue("Dirty flag must remain true while logout is pending", store.isCleanupInProgress)
+        assertNull("lastActiveUserId must not be overwritten while logout is pending", store.lastActiveUserId)
+        assertTrue("Cleanup stages must not run prematurely during pending logout revoke", executed.isEmpty())
+
+        allowRevokeFinish.complete(Unit)
+        assertEquals(BarrierResult.Clean, logoutJob.await())
+        assertFalse(store.isCleanupInProgress)
+        assertNull(store.lastActiveUserId)
+        assertEquals(AccountCleanupStage.entries, executed)
+    }
+
+    @Test
+    fun concurrentLogoutAndAccountSwitch_serializesUnderLockAndNeverMarksCleanupCompleteWhileTransitionPending() = runTest {
+        val store = InMemoryBarrierStore(isCleanupInProgress = false, lastActiveUserId = "user-a")
+        val switchEntered = CompletableDeferred<Unit>()
+        val allowSwitchFinish = CompletableDeferred<Unit>()
+        var revokeStarted = false
+        val executed = mutableListOf<AccountCleanupStage>()
+        val barrier = AccountTransitionBarrier(
+            stateStore = store,
+            stageRunners = AccountCleanupStage.entries.associateWith { stage ->
+                {
+                    executed += stage
+                    if (stage == AccountCleanupStage.CLEAR_USER_DATASTORE && !allowSwitchFinish.isCompleted) {
+                        switchEntered.complete(Unit)
+                        allowSwitchFinish.await()
+                    }
+                }
+            },
+        )
+
+        val switchJob = async { barrier.ensureReadyForAccount("user-b") }
+        switchEntered.await()
+
+        val logoutJob = async {
+            barrier.beginLogoutAndCleanup {
+                revokeStarted = true
+            }
+        }
+        runCurrent()
+        assertFalse(
+            "beginLogoutAndCleanup Phase 1 must wait for cleanupPersistenceLock before remote revoke",
+            revokeStarted,
+        )
+        assertFalse(logoutJob.isCompleted)
+
+        allowSwitchFinish.complete(Unit)
+        assertEquals(BarrierResult.Clean, switchJob.await())
+        assertEquals(BarrierResult.Clean, logoutJob.await())
+        assertTrue(revokeStarted)
+        assertFalse(store.isCleanupInProgress)
+        assertNull(store.lastActiveUserId)
+    }
+
+    @Test
+    fun overlappingLogoutTransitions_doNotMarkCleanupCompleteUntilFinalTransitionFinishes() = runTest {
+        val store = InMemoryBarrierStore(isCleanupInProgress = false, lastActiveUserId = "user-a")
+        val revoke1Started = CompletableDeferred<Unit>()
+        val revoke2Started = CompletableDeferred<Unit>()
+        val gate1 = CompletableDeferred<Unit>()
+        val gate2 = CompletableDeferred<Unit>()
+        val executed = mutableListOf<AccountCleanupStage>()
+        val barrier = AccountTransitionBarrier(
+            stateStore = store,
+            stageRunners = AccountCleanupStage.entries.associateWith { stage ->
+                { executed += stage }
+            },
+        )
+
+        val logout1 = async {
+            barrier.beginLogoutAndCleanup {
+                revoke1Started.complete(Unit)
+                gate1.await()
+            }
+        }
+        revoke1Started.await()
+
+        val logout2 = async {
+            barrier.beginLogoutAndCleanup {
+                revoke2Started.complete(Unit)
+                gate2.await()
+            }
+        }
+        revoke2Started.await()
+        assertTrue(store.isCleanupInProgress)
+
+        gate1.complete(Unit)
+        val result1 = logout1.await()
+        assertTrue("First logout must block while second logout is pending", result1 is BarrierResult.Blocked)
+        assertTrue("Dirty flag must stay true until final logout finishes", store.isCleanupInProgress)
+        assertTrue("Cleanup stages must not run while second logout is pending", executed.isEmpty())
+
+        gate2.complete(Unit)
+        assertEquals(BarrierResult.Clean, logout2.await())
+        assertFalse(store.isCleanupInProgress)
+        assertNull(store.lastActiveUserId)
+        assertEquals(AccountCleanupStage.entries, executed)
+    }
+
+    @Test
+    fun cancelledLogoutDuringRemoteRevoke_keepsBarrierDirtyAndAllowsStartupRecovery() = runTest {
+        val store = InMemoryBarrierStore(isCleanupInProgress = false, lastActiveUserId = "user-a")
+        val revokeStarted = CompletableDeferred<Unit>()
+        val neverCompletes = CompletableDeferred<Unit>()
+        val executed = mutableListOf<AccountCleanupStage>()
+        val barrier = AccountTransitionBarrier(
+            stateStore = store,
+            stageRunners = AccountCleanupStage.entries.associateWith { stage ->
+                { executed += stage }
+            },
+        )
+
+        val logoutJob = launch {
+            barrier.beginLogoutAndCleanup {
+                revokeStarted.complete(Unit)
+                neverCompletes.await()
+            }
+        }
+        revokeStarted.await()
+        assertTrue(store.isCleanupInProgress)
+
+        logoutJob.cancel()
+        runCurrent()
+        assertTrue("Cancelled logout must leave barrier dirty", store.isCleanupInProgress)
+        assertTrue(executed.isEmpty())
+
+        // Startup recovery must succeed (pendingLogoutTransitions must not leak on cancellation).
+        assertEquals(BarrierResult.Clean, barrier.recoverIfDirtyOnStartup())
+        assertFalse(store.isCleanupInProgress)
+        assertNull(store.lastActiveUserId)
+        assertEquals(AccountCleanupStage.entries, executed)
     }
 }

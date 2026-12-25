@@ -13,6 +13,8 @@ import com.uplift.app.core.security.BarrierStateStore
 import com.uplift.app.domain.model.AppResult
 import com.uplift.app.domain.model.SignUpOutcome
 import com.uplift.app.domain.repository.AuthRepository
+import com.uplift.app.core.security.StoredDeviceIdentity
+import com.uplift.app.domain.repository.DeviceRegistrationReason
 import com.uplift.app.domain.repository.DeviceRepository
 import com.uplift.app.domain.repository.ProfileRepository
 import org.junit.Assert.assertTrue
@@ -110,6 +112,12 @@ class AuthFlowUiTest {
             },
             deviceRepository = object : DeviceRepository {
                 override suspend fun registerCurrentDevice() = AppResult.Success("d1")
+                override suspend fun ensureDeviceRegistered(reason: DeviceRegistrationReason) =
+                    AppResult.Success(StoredDeviceIdentity("d1", "u1", true))
+                override suspend fun onFcmTokenRotated(newToken: String) =
+                    AppResult.Success(StoredDeviceIdentity("d1", "u1", true))
+                override suspend fun handleDeviceRevokedOrInvalid(ownerUserId: String, rejectedDeviceId: String) = Unit
+                override fun currentDeviceIdentityForUser(ownerUserId: String): StoredDeviceIdentity? = null
                 override suspend fun revokeCurrentDeviceBestEffort() = Unit
             },
             accountTransitionBarrier = barrier,

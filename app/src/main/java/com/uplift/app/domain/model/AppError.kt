@@ -57,6 +57,7 @@ sealed interface AppError {
     data object QuietWindowLimitReached : AppError
     data object AlarmLeadTimeTooShort : AppError
     data object RecurringNotSupported : AppError
+    data object UserNotFound : AppError
     data class Validation(val message: String) : AppError
     data class Unknown(val message: String = "Something went wrong. Please try again.") : AppError
 }

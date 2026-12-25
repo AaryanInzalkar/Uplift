@@ -6,8 +6,8 @@ import io.github.jan.supabase.exceptions.HttpRequestException
 import io.github.jan.supabase.exceptions.RestException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -94,6 +94,11 @@ object ApiErrorMapper {
             "INVALID_UNCONFIRMED_REASON" -> AppError.Validation("Unsupported unconfirmed reason.")
             "INVALID_TIMESTAMP" -> AppError.Validation("The provided timestamp is outside the valid range.")
             "TOO_MANY_ALARM_IDS" -> AppError.Validation("Too many alarm IDs provided in a single reconciliation request.")
+            "USER_NOT_FOUND" -> AppError.UserNotFound
+            "INVALID_ACTION", "INVALID_JSON", "VALIDATION_ERROR" -> AppError.Validation("The request is invalid.")
+            "UNSUPPORTED_MEDIA_TYPE" -> AppError.Validation("Unsupported request format.")
+            "PAYLOAD_TOO_LARGE" -> AppError.Validation("The request payload is too large.")
+            "SERVICE_UNAVAILABLE" -> AppError.Unknown("Service is temporarily unavailable. Please try again.")
             else -> when (statusCode) {
                 401 -> AppError.Unauthorized
                 403 -> AppError.InsufficientCirclePermission
@@ -128,18 +133,20 @@ object ApiErrorMapper {
     }
 
     private fun mapRestError(error: RestException): AppError {
-        val code = extractErrorCode(error.description)
-        val raw = (error.message.orEmpty() + " " + error.description.orEmpty()).lowercase()
-        return when {
-            code == "UNAUTHORIZED" || error.statusCode == 401 -> AppError.Unauthorized
-            code == "INSUFFICIENT_ROLE" || error.statusCode == 403 -> AppError.InsufficientCirclePermission
-            code == "CIRCLE_UNAVAILABLE" -> AppError.CircleUnavailable
-            code == "RATE_LIMITED" || error.statusCode == 429 -> AppError.RateLimited
-            code == "INVALID_USERNAME" -> AppError.InvalidUsername
-            code == "INVALID_IMAGE_FORMAT" -> AppError.InvalidImageFormat
-            code == "FILE_TOO_LARGE" || error.statusCode == 413 -> AppError.FileTooLarge
-            "23505" in raw && "username" in raw -> AppError.UsernameTaken
-            "profiles_username_lower_unique" in raw -> AppError.UsernameTaken
+        val raw = (error.message.orEmpty() + " " + error.description.orEmpty() + " " + error.error).lowercase()
+        if (("23505" in raw && "username" in raw) || "profiles_username_lower_unique" in raw) {
+            return AppError.UsernameTaken
+        }
+        val rawBody = listOfNotNull(error.description, error.error)
+            .firstOrNull { extractErrorCode(it) != null }
+        if (rawBody != null) {
+            return mapEdgeErrorBody(error.statusCode, rawBody)
+        }
+        return when (error.statusCode) {
+            401 -> AppError.Unauthorized
+            403 -> AppError.InsufficientCirclePermission
+            413 -> AppError.FileTooLarge
+            429 -> AppError.RateLimited
             else -> AppError.Unknown()
         }
     }
@@ -147,8 +154,11 @@ object ApiErrorMapper {
     private fun extractErrorCode(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
         return runCatching {
-            val root = json.parseToJsonElement(raw).jsonObject
-            root["error"]?.jsonObject?.get("code")?.jsonPrimitive?.content
+            val root = json.parseToJsonElement(raw) as? JsonObject ?: return null
+            val errorObj = root["error"] as? JsonObject ?: return null
+            val codePrimitive = errorObj["code"] as? JsonPrimitive ?: return null
+            if (!codePrimitive.isString) return null
+            codePrimitive.content.trim().takeIf { it.isNotEmpty() }
         }.getOrNull()
     }
 

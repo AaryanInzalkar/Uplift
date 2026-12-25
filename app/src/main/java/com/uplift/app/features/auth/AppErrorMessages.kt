@@ -105,6 +105,8 @@ fun AppError.toUserMessage(): String = when (this) {
         "Alarm time must be at least 5 minutes in the future."
     AppError.RecurringNotSupported ->
         "Recurring remote alarms are not supported yet."
+    AppError.UserNotFound ->
+        "This user could not be found."
     is AppError.Validation -> message
     is AppError.Unknown -> message
 }
