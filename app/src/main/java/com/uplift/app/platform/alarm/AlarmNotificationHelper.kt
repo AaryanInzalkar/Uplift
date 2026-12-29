@@ -157,7 +157,47 @@ class AlarmNotificationHelper @Inject constructor(
         minute: Int,
         snoozeAllowed: Boolean,
         snoozeDurationMinutes: Int,
-    ): Notification {
+    ): Notification = buildAndPostFallbackAudibleNotification(
+        alarmId = alarmId,
+        instanceId = instanceId,
+        alarmRequestCode = alarmRequestCode,
+        label = label,
+        hour = hour,
+        minute = minute,
+        snoozeAllowed = snoozeAllowed,
+        snoozeDurationMinutes = snoozeDurationMinutes,
+    ).first
+
+    fun postFallbackAudibleNotificationWithResult(
+        alarmId: String,
+        instanceId: String,
+        alarmRequestCode: Int,
+        label: String?,
+        hour: Int,
+        minute: Int,
+        snoozeAllowed: Boolean,
+        snoozeDurationMinutes: Int,
+    ): Boolean = buildAndPostFallbackAudibleNotification(
+        alarmId = alarmId,
+        instanceId = instanceId,
+        alarmRequestCode = alarmRequestCode,
+        label = label,
+        hour = hour,
+        minute = minute,
+        snoozeAllowed = snoozeAllowed,
+        snoozeDurationMinutes = snoozeDurationMinutes,
+    ).second
+
+    private fun buildAndPostFallbackAudibleNotification(
+        alarmId: String,
+        instanceId: String,
+        alarmRequestCode: Int,
+        label: String?,
+        hour: Int,
+        minute: Int,
+        snoozeAllowed: Boolean,
+        snoozeDurationMinutes: Int,
+    ): Pair<Notification, Boolean> {
         ensureChannels()
         val timeText = formatTime(hour, minute)
         val contentText = label?.takeIf { it.isNotBlank() }
@@ -202,10 +242,11 @@ class AlarmNotificationHelper @Inject constructor(
         val notification = builder.build().apply {
             flags = flags or Notification.FLAG_INSISTENT
         }
-        runCatching {
+        val posted = runCatching {
             notificationManager.notify(FALLBACK_NOTIFICATION_ID, notification)
-        }
-        return notification
+            true
+        }.getOrDefault(false)
+        return notification to posted
     }
 
     fun cancelRingingAndFallbackNotifications() {

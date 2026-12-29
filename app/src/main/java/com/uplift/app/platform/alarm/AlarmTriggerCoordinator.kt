@@ -16,8 +16,10 @@ import com.uplift.app.domain.model.AlarmInstanceKind
 import com.uplift.app.domain.model.AlarmInstanceState
 import com.uplift.app.domain.model.AlarmOccurrenceInstance
 import com.uplift.app.domain.model.AlarmStatus
+import com.uplift.app.domain.model.AlarmType
 import com.uplift.app.domain.model.LocalAlarm
 import com.uplift.app.domain.model.SchedulingPrecision
+import com.uplift.app.platform.alarm.remote.RemoteAlarmLifecycleDelegate
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.time.Clock
 import java.time.Instant
@@ -38,9 +40,12 @@ interface AlarmRingingPresenter {
      */
     fun tryStartForegroundService(state: ActiveRingingState): Boolean
 
+    fun tryStartRemoteForegroundService(state: ActiveRingingState): Boolean =
+        tryStartForegroundService(state)
+
     fun stopForegroundService()
 
-    fun postAudibleFallbackNotification(state: ActiveRingingState)
+    fun postAudibleFallbackNotification(state: ActiveRingingState): Boolean
 
     fun cancelRingingAndFallbackNotifications()
 
@@ -58,9 +63,19 @@ class AndroidAlarmRingingPresenter @Inject constructor(
     private val stateHolder: AlarmRingingStateHolder,
 ) : AlarmRingingPresenter {
 
-    override fun tryStartForegroundService(state: ActiveRingingState): Boolean {
+    override fun tryStartForegroundService(state: ActiveRingingState): Boolean =
+        startServiceInternal(state, isRemoteAlarm = false)
+
+    override fun tryStartRemoteForegroundService(state: ActiveRingingState): Boolean =
+        startServiceInternal(state, isRemoteAlarm = true)
+
+    private fun startServiceInternal(state: ActiveRingingState, isRemoteAlarm: Boolean): Boolean {
         return try {
-            val intent = AlarmRingingService.buildStartIntent(context, state)
+            val intent = AlarmRingingService.buildStartIntent(
+                context = context,
+                state = state,
+                isRemoteAlarm = isRemoteAlarm,
+            )
             ContextCompat.startForegroundService(context, intent)
             true
         } catch (t: Throwable) {
@@ -76,8 +91,8 @@ class AndroidAlarmRingingPresenter @Inject constructor(
         AlarmRingingService.stop(context)
     }
 
-    override fun postAudibleFallbackNotification(state: ActiveRingingState) {
-        notificationHelper.postFallbackAudibleNotification(
+    override fun postAudibleFallbackNotification(state: ActiveRingingState): Boolean =
+        notificationHelper.postFallbackAudibleNotificationWithResult(
             alarmId = state.alarmId,
             instanceId = state.instanceId,
             alarmRequestCode = state.alarmRequestCode,
@@ -87,7 +102,6 @@ class AndroidAlarmRingingPresenter @Inject constructor(
             snoozeAllowed = state.snoozeAllowed,
             snoozeDurationMinutes = state.snoozeDurationMinutes,
         )
-    }
 
     override fun cancelRingingAndFallbackNotifications() {
         notificationHelper.cancelRingingAndFallbackNotifications()
@@ -136,7 +150,26 @@ class AlarmTriggerCoordinator @Inject constructor(
     private val accountTransitionBarrier: AccountTransitionBarrier,
     private val clock: Clock,
     private val appConfig: AppConfig,
+    private val remoteLifecycleDelegate: RemoteAlarmLifecycleDelegate?,
 ) {
+    internal constructor(
+        dao: LocalAlarmDao,
+        scheduler: AlarmScheduler,
+        presenter: AlarmRingingPresenter,
+        permissionChecker: AlarmPermissionChecker,
+        accountTransitionBarrier: AccountTransitionBarrier,
+        clock: Clock,
+        appConfig: AppConfig,
+    ) : this(
+        dao = dao,
+        scheduler = scheduler,
+        presenter = presenter,
+        permissionChecker = permissionChecker,
+        accountTransitionBarrier = accountTransitionBarrier,
+        clock = clock,
+        appConfig = appConfig,
+        remoteLifecycleDelegate = null,
+    )
 
     suspend fun handleAlarmTriggered(
         alarmId: String,
@@ -152,14 +185,71 @@ class AlarmTriggerCoordinator @Inject constructor(
         if (activeUserId != null && alarm.ownerUserId != activeUserId) {
             return null
         }
+
+        // For incoming REMOTE alarms, verify eligibility BEFORE superseding any currently
+        // ringing alarm so an ineligible PENDING_SYNC alarm cannot silence an active wake-up alarm.
+        if (alarm.alarmType == AlarmType.REMOTE) {
+            val preCheckEligible = remoteLifecycleDelegate?.canTriggerRemoteAlarmPreCheck(alarmId, kind) == true
+            if (!preCheckEligible) {
+                return remoteLifecycleDelegate?.handleRemoteTriggered(
+                    alarmId = alarmId,
+                    kind = kind,
+                    priorSnoozeCount = priorSnoozeCount,
+                )
+            }
+        }
+
+        // Supersede any concurrently ringing alarm BEFORE acquiring the incoming alarm's lock
+        // so two alarm locks are NEVER nested.
+        val nowInstant = clock.instant()
+        val nowMs = nowInstant.toEpochMilli()
+        val currentlyRinging = dao.getAllRingingInstances()
+        for (otherEntity in currentlyRinging) {
+            val otherInstance = otherEntity.toDomain()
+            val otherAlarm = dao.getAlarm(otherInstance.alarmId)?.toDomain() ?: continue
+            if (otherAlarm.alarmType == AlarmType.REMOTE) {
+                if (otherAlarm.id != alarm.id) {
+                    remoteLifecycleDelegate?.supersedeRingingRemoteAlarm(otherAlarm.id, otherInstance.id)
+                }
+                continue
+            }
+            val superseded = AlarmStateMachine.supersedeByNewAlarm(
+                instance = otherInstance,
+                alarm = otherAlarm,
+                nowEpochMs = nowMs,
+                config = appConfig,
+            )
+            if (superseded is AlarmStateMachine.TransitionResult.Updated) {
+                dao.upsertInstance(AlarmInstanceEntity.fromDomain(superseded.instance))
+                if (superseded.shouldCancelTimeout) {
+                    scheduler.cancelRingTimeout(otherAlarm.alarmRequestCode)
+                }
+                superseded.followUpTriggerAtEpochMs?.let { followUpMs ->
+                    scheduler.scheduleAlarmTrigger(
+                        alarmId = otherAlarm.id,
+                        alarmRequestCode = otherAlarm.alarmRequestCode,
+                        kind = AlarmInstanceKind.FOLLOW_UP,
+                        triggerAtEpochMs = followUpMs,
+                        allowApproximateFallback = true,
+                    )
+                }
+            }
+        }
+
+        // Route REMOTE alarms strictly through the locked Phase 1/Phase 2 WAL delegate.
+        if (alarm.alarmType == AlarmType.REMOTE) {
+            return remoteLifecycleDelegate?.handleRemoteTriggered(
+                alarmId = alarmId,
+                kind = kind,
+                priorSnoozeCount = priorSnoozeCount,
+            )
+        }
+
         if (kind == AlarmInstanceKind.PRIMARY && !alarm.enabled) {
             return null
         }
 
-        val nowInstant = clock.instant()
-        val nowMs = nowInstant.toEpochMilli()
-
-        // Step 1: If recurring PRIMARY alarm, immediately arm the next occurrence so it survives
+        // Step 1 (PERSONAL): If recurring PRIMARY alarm, immediately arm the next occurrence so it survives
         // stop, snooze, auto-silence, or process death.
         if (kind == AlarmInstanceKind.PRIMARY) {
             if (alarm.isRecurring) {
@@ -211,35 +301,7 @@ class AlarmTriggerCoordinator @Inject constructor(
             }
         }
 
-        // Step 2: Supersede any concurrently ringing alarm cleanly.
-        val currentlyRinging = dao.getAllRingingInstances()
-        for (otherEntity in currentlyRinging) {
-            val otherInstance = otherEntity.toDomain()
-            val otherAlarm = dao.getAlarm(otherInstance.alarmId)?.toDomain() ?: continue
-            val superseded = AlarmStateMachine.supersedeByNewAlarm(
-                instance = otherInstance,
-                alarm = otherAlarm,
-                nowEpochMs = nowMs,
-                config = appConfig,
-            )
-            if (superseded is AlarmStateMachine.TransitionResult.Updated) {
-                dao.upsertInstance(AlarmInstanceEntity.fromDomain(superseded.instance))
-                if (superseded.shouldCancelTimeout) {
-                    scheduler.cancelRingTimeout(otherAlarm.alarmRequestCode)
-                }
-                superseded.followUpTriggerAtEpochMs?.let { followUpMs ->
-                    scheduler.scheduleAlarmTrigger(
-                        alarmId = otherAlarm.id,
-                        alarmRequestCode = otherAlarm.alarmRequestCode,
-                        kind = AlarmInstanceKind.FOLLOW_UP,
-                        triggerAtEpochMs = followUpMs,
-                        allowApproximateFallback = true,
-                    )
-                }
-            }
-        }
-
-        // Step 3: Persist new RINGING occurrence with an explicit persisted auto-silence deadline.
+        // Step 2 (PERSONAL): Persist new RINGING occurrence with an explicit persisted auto-silence deadline.
         val autoSilenceAtMs = nowMs + appConfig.maxAlarmRingDurationMinutes * 60_000L
         val instanceId = UUID.randomUUID().toString()
         val snoozeAllowed = alarm.snoozeEnabled && priorSnoozeCount < alarm.maxSnoozeCount
@@ -312,6 +374,12 @@ class AlarmTriggerCoordinator @Inject constructor(
         val instance = entity.toDomain()
         if (instance.state != AlarmInstanceState.RINGING) return false
         val alarm = dao.getAlarm(instance.alarmId)?.toDomain() ?: return false
+        if (alarm.alarmType == AlarmType.REMOTE) {
+            return remoteLifecycleDelegate?.promoteRemoteFallbackToForegroundAudio(
+                alarmId = alarm.id,
+                instanceId = instance.id,
+            ) ?: false
+        }
         val autoSilenceAt = instance.autoSilenceAtEpochMs
             ?: (clock.instant().toEpochMilli() + appConfig.maxAlarmRingDurationMinutes * 60_000L)
         if (clock.instant().toEpochMilli() >= autoSilenceAt) {
@@ -343,8 +411,11 @@ class AlarmTriggerCoordinator @Inject constructor(
     }
 
     suspend fun handleUserStop(alarmId: String, instanceId: String): AlarmOccurrenceInstance? {
-        val instance = dao.getInstance(instanceId)?.toDomain() ?: return null
         val alarm = dao.getAlarm(alarmId)?.toDomain() ?: return null
+        if (alarm.alarmType == AlarmType.REMOTE) {
+            return remoteLifecycleDelegate?.handleRemoteUserStop(alarmId, instanceId)
+        }
+        val instance = dao.getInstance(instanceId)?.toDomain() ?: return null
         val nowMs = clock.instant().toEpochMilli()
         val result = AlarmStateMachine.dismissByUser(instance, alarm, nowMs, appConfig)
         if (result !is AlarmStateMachine.TransitionResult.Updated) {
@@ -375,8 +446,11 @@ class AlarmTriggerCoordinator @Inject constructor(
     }
 
     suspend fun handleSnooze(alarmId: String, instanceId: String): AlarmOccurrenceInstance? {
-        val instance = dao.getInstance(instanceId)?.toDomain() ?: return null
         val alarm = dao.getAlarm(alarmId)?.toDomain() ?: return null
+        if (alarm.alarmType == AlarmType.REMOTE) {
+            return remoteLifecycleDelegate?.handleRemoteSnooze(alarmId, instanceId)
+        }
+        val instance = dao.getInstance(instanceId)?.toDomain() ?: return null
         val nowMs = clock.instant().toEpochMilli()
         val result = AlarmStateMachine.snooze(instance, alarm, nowMs)
         if (result !is AlarmStateMachine.TransitionResult.Updated) return null
@@ -399,8 +473,11 @@ class AlarmTriggerCoordinator @Inject constructor(
     }
 
     suspend fun handleRingTimeout(alarmId: String, instanceId: String): AlarmOccurrenceInstance? {
-        val instance = dao.getInstance(instanceId)?.toDomain() ?: return null
         val alarm = dao.getAlarm(alarmId)?.toDomain() ?: return null
+        if (alarm.alarmType == AlarmType.REMOTE) {
+            return remoteLifecycleDelegate?.handleRemoteRingTimeout(alarmId, instanceId)
+        }
+        val instance = dao.getInstance(instanceId)?.toDomain() ?: return null
         val nowMs = clock.instant().toEpochMilli()
         val result = AlarmStateMachine.autoSilence(instance, alarm, nowMs, appConfig)
         if (result !is AlarmStateMachine.TransitionResult.Updated) return instance
@@ -433,6 +510,10 @@ class AlarmTriggerCoordinator @Inject constructor(
             ?: return AlarmStateMachine.TransitionResult.Rejected("Alarm record not found.")
         val alarm = dao.getAlarm(instance.alarmId)?.toDomain()
             ?: return AlarmStateMachine.TransitionResult.Rejected("Alarm record not found.")
+        if (alarm.alarmType == AlarmType.REMOTE) {
+            return remoteLifecycleDelegate?.handleRemoteConfirmWakeUp(alarm.id, instanceId)
+                ?: AlarmStateMachine.TransitionResult.Rejected("Remote alarm handler unavailable.")
+        }
         val nowMs = clock.instant().toEpochMilli()
         val result = AlarmStateMachine.confirmWakeUp(instance, nowMs)
         if (result is AlarmStateMachine.TransitionResult.Updated) {
@@ -454,9 +535,20 @@ class AlarmTriggerCoordinator @Inject constructor(
     }
 
     suspend fun recoverRingingStateIfStillActive(): ActiveRingingState? {
+        if (accountTransitionBarrier.isCleanupPending()) return null
+        val activeUserId = accountTransitionBarrier.lastActiveUserId()
         val nowMs = clock.instant().toEpochMilli()
         val ringing = dao.getAllRingingInstances().firstOrNull()?.toDomain() ?: return null
         val alarm = dao.getAlarm(ringing.alarmId)?.toDomain() ?: return null
+        if (alarm.alarmType == AlarmType.REMOTE) {
+            if (activeUserId == null || alarm.ownerUserId != activeUserId) return null
+            if (
+                alarm.status in RemoteAlarmLifecycleDelegate.TERMINAL_ACTIVATION_LOCAL_STATUSES ||
+                alarm.serverStatus in RemoteAlarmLifecycleDelegate.TERMINAL_ACTIVATION_SERVER_STATUSES
+            ) {
+                return null
+            }
+        }
         val autoSilenceAt = ringing.autoSilenceAtEpochMs ?: (nowMs + 60_000L)
         if (nowMs >= autoSilenceAt) {
             handleRingTimeout(alarm.id, ringing.id)
@@ -476,7 +568,7 @@ class AlarmTriggerCoordinator @Inject constructor(
         )
     }
 
-    suspend fun reconcileAllEnabledAlarms() {
+    suspend fun reconcileAllEnabledAlarms(triggerAction: String? = null) {
         if (accountTransitionBarrier.isCleanupPending()) return
         val nowInstant = clock.instant()
         val nowMs = nowInstant.toEpochMilli()
@@ -492,7 +584,10 @@ class AlarmTriggerCoordinator @Inject constructor(
         }
 
         val activeUserId = accountTransitionBarrier.lastActiveUserId() ?: return
-        val alarms = dao.getEnabledAlarmsForUser(activeUserId).map { it.toDomain() }
+        // STRICT Stage 5 separation: only PERSONAL alarms use local offline rescheduling.
+        val alarms = dao.getEnabledAlarmsForUser(activeUserId)
+            .map { it.toDomain() }
+            .filter { it.alarmType == AlarmType.PERSONAL }
         val exactGranted = permissionChecker.canScheduleExactAlarms()
         var downgradedFromExact = 0
 
@@ -559,5 +654,11 @@ class AlarmTriggerCoordinator @Inject constructor(
         if (downgradedFromExact > 0) {
             presenter.postExactPermissionRevokedNotification(downgradedFromExact)
         }
+
+        // REMOTE alarms: NEVER rearm or ring offline; disarm and defer to authoritative server reconcile.
+        remoteLifecycleDelegate?.handleRemoteSystemReconciliationOffline(
+            ownerUserId = activeUserId,
+            triggerAction = triggerAction,
+        )
     }
 }

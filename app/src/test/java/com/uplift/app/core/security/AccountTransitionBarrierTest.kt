@@ -1,5 +1,10 @@
 package com.uplift.app.core.security
 
+import com.uplift.app.platform.alarm.remote.SenderRefreshWorkManagerClient
+import com.uplift.app.platform.alarm.remote.WorkManagerSenderAlarmRefreshScheduler
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequest
+import androidx.work.WorkInfo
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -365,5 +370,233 @@ class AccountTransitionBarrierTest {
         assertFalse(store.isCleanupInProgress)
         assertNull(store.lastActiveUserId)
         assertEquals(AccountCleanupStage.entries, executed)
+    }
+
+    @Test
+    fun withCleanAccountFenceSuspend_enforcesOwnerGenerationDirtyAndPendingLogout() = runTest {
+        val store = InMemoryBarrierStore(isCleanupInProgress = false, lastActiveUserId = "user-a")
+        val barrier = AccountTransitionBarrier(
+            stateStore = store,
+            stageRunners = AccountCleanupStage.entries.associateWith { {} },
+        )
+        val gen = barrier.currentTransitionGeneration()
+
+        // Exact & case-insensitive match succeed and support suspending blocks.
+        var suspendedRan = false
+        val ok = barrier.withCleanAccountFenceSuspend("USER-A", gen) {
+            kotlinx.coroutines.yield()
+            suspendedRan = true
+            "committed"
+        }
+        assertEquals("committed", ok)
+        assertTrue(suspendedRan)
+
+        // Blank owner rejected.
+        assertNull(barrier.withCleanAccountFenceSuspend("  ", gen) { "nope" })
+
+        // Mismatched owner rejected.
+        assertNull(barrier.withCleanAccountFenceSuspend("user-b", gen) { "nope" })
+
+        // Stale transition generation rejected.
+        assertNull(barrier.withCleanAccountFenceSuspend("user-a", gen + 1) { "nope" })
+
+        // Null lastActiveUserId rejected by default (requireExactActiveUser = true),
+        // allowed only when explicitly opted out.
+        store.lastActiveUserId = null
+        assertNull(barrier.withCleanAccountFenceSuspend("user-a", gen) { "nope" })
+        assertEquals(
+            "allowed",
+            barrier.withCleanAccountFenceSuspend("user-a", gen, requireExactActiveUser = false) { "allowed" },
+        )
+
+        // Dirty cleanup flag rejected.
+        store.lastActiveUserId = "user-a"
+        store.isCleanupInProgress = true
+        assertNull(barrier.withCleanAccountFenceSuspend("user-a", gen) { "nope" })
+
+        // Pending logout transition rejected even before cleanup stages execute.
+        store.isCleanupInProgress = false
+        val revokeStarted = CompletableDeferred<Unit>()
+        val releaseRevoke = CompletableDeferred<Unit>()
+        val logoutJob = async {
+            barrier.beginLogoutAndCleanup {
+                revokeStarted.complete(Unit)
+                releaseRevoke.await()
+            }
+        }
+        revokeStarted.await()
+        assertNull(
+            barrier.withCleanAccountFenceSuspend("user-a", barrier.currentTransitionGeneration()) { "nope" },
+        )
+        releaseRevoke.complete(Unit)
+        assertEquals(BarrierResult.Clean, logoutJob.await())
+    }
+
+    @Test
+    fun withCleanAccountFenceSuspend_serializesAgainstConcurrentLogoutAndSwitch() = runTest {
+        val store = InMemoryBarrierStore(isCleanupInProgress = false, lastActiveUserId = "user-a")
+        val fenceEntered = CompletableDeferred<Unit>()
+        val allowFenceFinish = CompletableDeferred<Unit>()
+        var cleanupRan = false
+        val barrier = AccountTransitionBarrier(
+            stateStore = store,
+            stageRunners = AccountCleanupStage.entries.associateWith { stage ->
+                {
+                    if (stage == AccountCleanupStage.CLEAR_ROOM_DB) cleanupRan = true
+                }
+            },
+        )
+        val gen = barrier.currentTransitionGeneration()
+
+        val writeJob = async {
+            barrier.withCleanAccountFenceSuspend("user-a", gen) {
+                fenceEntered.complete(Unit)
+                allowFenceFinish.await()
+                "written"
+            }
+        }
+        fenceEntered.await()
+
+        val switchJob = async { barrier.ensureReadyForAccount("user-b") }
+        runCurrent()
+        assertFalse("Account switch must wait for active fenced commit", cleanupRan)
+        assertFalse(switchJob.isCompleted)
+
+        allowFenceFinish.complete(Unit)
+        assertEquals("written", writeJob.await())
+        assertEquals(BarrierResult.Clean, switchJob.await())
+        assertTrue(cleanupRan)
+        assertEquals("user-b", store.lastActiveUserId)
+
+        // Old generation write after switch must fail closed without invoking block.
+        var staleBlockInvoked = false
+        assertNull(
+            barrier.withCleanAccountFenceSuspend("user-a", gen) {
+                staleBlockInvoked = true
+                "stale"
+            },
+        )
+        assertFalse(staleBlockInvoked)
+    }
+
+    @Test
+    fun withCleanAccountFenceSuspend_releasesLockOnExceptionAndCancellation() = runTest {
+        val store = InMemoryBarrierStore(isCleanupInProgress = false, lastActiveUserId = "user-a")
+        val barrier = AccountTransitionBarrier(
+            stateStore = store,
+            stageRunners = AccountCleanupStage.entries.associateWith { {} },
+        )
+        val gen = barrier.currentTransitionGeneration()
+
+        // Runtime exception inside suspending block releases cleanupPersistenceLock.
+        val threw = try {
+            barrier.withCleanAccountFenceSuspend("user-a", gen) {
+                kotlinx.coroutines.yield()
+                throw IllegalStateException("Simulated Room write failure")
+            }
+            false
+        } catch (_: IllegalStateException) {
+            true
+        }
+        assertTrue(threw)
+        assertEquals("recovered", barrier.withCleanAccountFenceSuspend("user-a", gen) { "recovered" })
+
+        // Cancellation inside suspending block also releases cleanupPersistenceLock.
+        val entered = CompletableDeferred<Unit>()
+        val never = CompletableDeferred<Unit>()
+        val job = launch {
+            barrier.withCleanAccountFenceSuspend("user-a", gen) {
+                entered.complete(Unit)
+                never.await()
+            }
+        }
+        entered.await()
+        job.cancel()
+        runCurrent()
+        assertTrue(job.isCancelled)
+
+        assertEquals("after_cancel", barrier.withCleanAccountFenceSuspend("user-a", gen) { "after_cancel" })
+        assertEquals(BarrierResult.Clean, barrier.ensureReadyForAccount("user-b"))
+    }
+
+    @Test
+    fun workCleanupHook_runsBeforeRoomClearAcrossLogoutSwitchAndNullUserRecoveryAndNeverBlocksOnFailure() = runTest {
+        class RecordingWorkClient(
+            private val failCancel: Boolean = false,
+            private val stallForever: Boolean = false,
+        ) : SenderRefreshWorkManagerClient {
+            val cancelledTags = mutableListOf<String>()
+            override suspend fun getUniqueWorkStates(uniqueWorkName: String): List<WorkInfo.State> = emptyList()
+            override suspend fun enqueueUniqueWork(
+                uniqueWorkName: String,
+                policy: ExistingWorkPolicy,
+                request: OneTimeWorkRequest,
+            ) = Unit
+            override suspend fun cancelAllWorkByTag(tag: String) {
+                cancelledTags += tag
+                if (stallForever) CompletableDeferred<Unit>().await()
+                if (failCancel) throw IllegalStateException("WorkManager unavailable")
+            }
+        }
+
+        // 1. Logout: hook executes in CANCEL_LOCAL_ALARMS strictly before CLEAR_ROOM_DB.
+        val logoutStore = InMemoryBarrierStore(lastActiveUserId = "user-a")
+        val logoutClient = RecordingWorkClient(failCancel = true)
+        val logoutHook = WorkManagerSenderAlarmRefreshScheduler(logoutClient)
+        val logoutEvents = mutableListOf<String>()
+        val logoutBarrier = AccountTransitionBarrier(
+            stateStore = logoutStore,
+            stageRunners = AccountCleanupStage.entries.associateWith { stage ->
+                {
+                    logoutEvents += stage.name
+                    if (stage == AccountCleanupStage.CANCEL_LOCAL_ALARMS) {
+                        logoutEvents += "CANCEL_WORK"
+                        logoutHook.cancelSenderRefreshWorkBestEffort(logoutStore.lastActiveUserId)
+                    }
+                }
+            },
+        )
+        assertEquals(BarrierResult.Clean, logoutBarrier.beginLogoutAndCleanup {})
+        assertEquals(listOf("sender_alarm_refresh", "account:user-a"), logoutClient.cancelledTags)
+        assertTrue(logoutEvents.indexOf("CANCEL_WORK") < logoutEvents.indexOf(AccountCleanupStage.CLEAR_ROOM_DB.name))
+
+        // 2. Clean account switch: cancels previous user's work before Room wipe even when WorkManager stalls.
+        val switchStore = InMemoryBarrierStore(lastActiveUserId = "user-a")
+        val switchClient = RecordingWorkClient(stallForever = true)
+        val switchHook = WorkManagerSenderAlarmRefreshScheduler(switchClient, cleanupTimeoutMs = 50L)
+        val switchEvents = mutableListOf<String>()
+        val switchBarrier = AccountTransitionBarrier(
+            stateStore = switchStore,
+            stageRunners = AccountCleanupStage.entries.associateWith { stage ->
+                {
+                    switchEvents += stage.name
+                    if (stage == AccountCleanupStage.CANCEL_LOCAL_ALARMS) {
+                        switchEvents += "CANCEL_WORK"
+                        switchHook.cancelSenderRefreshWorkBestEffort(switchStore.lastActiveUserId)
+                    }
+                }
+            },
+        )
+        assertEquals(BarrierResult.Clean, switchBarrier.ensureReadyForAccount("user-b"))
+        assertTrue(switchClient.cancelledTags.isNotEmpty())
+        assertTrue(switchEvents.indexOf("CANCEL_WORK") < switchEvents.indexOf(AccountCleanupStage.CLEAR_ROOM_DB.name))
+        assertEquals("user-b", switchStore.lastActiveUserId)
+
+        // 3. Dirty startup recovery with null lastActiveUserId still cancels static sender_alarm_refresh tag.
+        val recoveryStore = InMemoryBarrierStore(isCleanupInProgress = true, lastActiveUserId = null)
+        val recoveryClient = RecordingWorkClient()
+        val recoveryHook = WorkManagerSenderAlarmRefreshScheduler(recoveryClient)
+        val recoveryBarrier = AccountTransitionBarrier(
+            stateStore = recoveryStore,
+            stageRunners = AccountCleanupStage.entries.associateWith { stage ->
+                {
+                    if (stage == AccountCleanupStage.CANCEL_LOCAL_ALARMS) {
+                        recoveryHook.cancelSenderRefreshWorkBestEffort(recoveryStore.lastActiveUserId)
+                    }
+                }
+            },
+        )
+        assertEquals(BarrierResult.Clean, recoveryBarrier.recoverIfDirtyOnStartup())
+        assertEquals(listOf("sender_alarm_refresh"), recoveryClient.cancelledTags)
     }
 }

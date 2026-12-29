@@ -16,6 +16,17 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
+ * Actual OS-confirmed outcome of attempting alarm audio and vibration output.
+ * Neither flag proves human perception; they record only that the OS accepted the output.
+ */
+data class AlertStartOutcome(
+    val audioStarted: Boolean,
+    val vibrationStarted: Boolean,
+) {
+    val anyOutputStarted: Boolean get() = audioStarted || vibrationStarted
+}
+
+/**
  * Manages looping `USAGE_ALARM` audio playback (with volume ducking for the S-028 maths
  * challenge) and alarm vibration. Gracefully falls back if system alarm URIs are unavailable.
  */
@@ -40,6 +51,11 @@ class AlarmAudioController @Inject constructor(
 
     @Synchronized
     fun start(vibrateEnabled: Boolean, initialVolumeRatio: Float = 1.0f) {
+        startWithOutcome(vibrateEnabled = vibrateEnabled, initialVolumeRatio = initialVolumeRatio)
+    }
+
+    @Synchronized
+    fun startWithOutcome(vibrateEnabled: Boolean, initialVolumeRatio: Float = 1.0f): AlertStartOutcome {
         stop()
         currentVolumeRatio = initialVolumeRatio.coerceIn(0.0f, 1.0f)
 
@@ -63,6 +79,7 @@ class AlarmAudioController @Inject constructor(
             RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
         )
 
+        var audioStarted = false
         for (uri in candidates) {
             val started = runCatching {
                 val player = MediaPlayer().apply {
@@ -73,15 +90,28 @@ class AlarmAudioController @Inject constructor(
                     prepare()
                     start()
                 }
-                mediaPlayer = player
-                true
+                if (player.isPlaying) {
+                    mediaPlayer = player
+                    true
+                } else {
+                    runCatching {
+                        player.reset()
+                        player.release()
+                    }
+                    false
+                }
             }.getOrDefault(false)
-            if (started) break
+            if (started) {
+                audioStarted = true
+                break
+            }
         }
 
-        if (vibrateEnabled) {
-            startVibration()
-        }
+        val vibrationStarted = if (vibrateEnabled) startVibration() else false
+        return AlertStartOutcome(
+            audioStarted = audioStarted,
+            vibrationStarted = vibrationStarted,
+        )
     }
 
     @Synchronized
@@ -115,12 +145,12 @@ class AlarmAudioController @Inject constructor(
         runCatching { vibrator?.cancel() }
     }
 
-    private fun startVibration() {
-        val vib = vibrator ?: return
-        if (!vib.hasVibrator()) return
+    private fun startVibration(): Boolean {
+        val vib = vibrator ?: return false
+        if (!vib.hasVibrator()) return false
         val pattern = longArrayOf(0L, 500L, 400L, 500L, 700L)
         val effect = VibrationEffect.createWaveform(pattern, 0)
-        runCatching {
+        return runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 val attrs = VibrationAttributes.Builder()
                     .setUsage(VibrationAttributes.USAGE_ALARM)
@@ -134,6 +164,7 @@ class AlarmAudioController @Inject constructor(
                 @Suppress("DEPRECATION")
                 vib.vibrate(effect, audioAttrs)
             }
-        }
+            true
+        }.getOrDefault(false)
     }
 }

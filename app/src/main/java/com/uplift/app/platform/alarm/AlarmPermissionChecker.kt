@@ -22,6 +22,8 @@ interface AlarmPermissionChecker {
     fun canScheduleExactAlarms(): Boolean
     fun areNotificationsEnabled(): Boolean
     fun isChannelEnabled(channelId: String): Boolean
+    /** Fail-closed default so existing test fakes compile; [AndroidAlarmPermissionChecker] overrides with real channel checks. */
+    fun canPostAudibleFallbackNotification(): Boolean = false
     fun canUseFullScreenIntent(): Boolean
     fun isIgnoringBatteryOptimizations(): Boolean
 
@@ -77,6 +79,15 @@ class AndroidAlarmPermissionChecker @Inject constructor(
         if (!areNotificationsEnabled()) return false
         val channel = notificationManager?.getNotificationChannel(channelId) ?: return true
         return channel.importance != NotificationManager.IMPORTANCE_NONE
+    }
+
+    override fun canPostAudibleFallbackNotification(): Boolean {
+        if (!areNotificationsEnabled()) return false
+        val channel = notificationManager?.getNotificationChannel(
+            AlarmNotificationHelper.CHANNEL_FALLBACK_AUDIBLE,
+        ) ?: return false
+        if (channel.importance < NotificationManager.IMPORTANCE_DEFAULT) return false
+        return channel.sound != null || channel.shouldVibrate()
     }
 
     override fun canUseFullScreenIntent(): Boolean {

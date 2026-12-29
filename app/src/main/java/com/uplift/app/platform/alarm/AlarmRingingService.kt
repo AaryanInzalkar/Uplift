@@ -9,6 +9,8 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.ServiceCompat
 import com.uplift.app.core.config.AppConfig
+import com.uplift.app.platform.alarm.remote.RemoteAlarmLifecycleDelegate
+import com.uplift.app.platform.alarm.remote.RemoteServiceActivationResult
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +37,7 @@ class AlarmRingingService : Service() {
     @Inject lateinit var audioController: AlarmAudioController
     @Inject lateinit var stateHolder: AlarmRingingStateHolder
     @Inject lateinit var coordinator: AlarmTriggerCoordinator
+    @Inject lateinit var remoteLifecycleDelegate: RemoteAlarmLifecycleDelegate
     @Inject lateinit var appConfig: AppConfig
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -72,6 +75,7 @@ class AlarmRingingService : Service() {
         val vibrateEnabled = intent?.getBooleanExtra(AlarmActions.EXTRA_VIBRATE_ENABLED, true) ?: true
         val autoSilenceAtMs = intent?.getLongExtra(AlarmActions.EXTRA_AUTO_SILENCE_AT_EPOCH_MS, 0L) ?: 0L
         val initialRatio = intent?.getFloatExtra(AlarmActions.EXTRA_VOLUME_RATIO, 1.0f) ?: 1.0f
+        val isRemoteAlarm = intent?.getBooleanExtra(AlarmActions.EXTRA_IS_REMOTE_ALARM, false) ?: false
 
         // Call startForeground IMMEDIATELY before any Room I/O to avoid ForegroundServiceDidNotStartInTimeException.
         val notification = notificationHelper.buildRingingServiceNotification(
@@ -102,6 +106,13 @@ class AlarmRingingService : Service() {
                 val active = coordinator.recoverRingingStateIfStillActive()
                 if (active == null) {
                     launch(Dispatchers.Main.immediate) { stopAlarmPlaybackAndSelf() }
+                } else if (remoteLifecycleDelegate.isRemoteAlarm(active.alarmId)) {
+                    activateRemoteAndHandleResult(
+                        alarmId = active.alarmId,
+                        instanceId = active.instanceId,
+                        vibrateEnabled = active.vibrateEnabled,
+                        initialVolumeRatio = 1.0f,
+                    )
                 } else {
                     launch(Dispatchers.Main.immediate) {
                         beginPlayback(active, initialVolumeRatio = 1.0f)
@@ -118,6 +129,18 @@ class AlarmRingingService : Service() {
                 launch(Dispatchers.Main.immediate) { stopAlarmPlaybackAndSelf() }
             }
             return START_NOT_STICKY
+        }
+
+        if (isRemoteAlarm) {
+            serviceScope.launch(Dispatchers.IO) {
+                activateRemoteAndHandleResult(
+                    alarmId = alarmId,
+                    instanceId = instanceId,
+                    vibrateEnabled = vibrateEnabled,
+                    initialVolumeRatio = initialRatio,
+                )
+            }
+            return START_STICKY
         }
 
         val state = ActiveRingingState(
@@ -141,6 +164,39 @@ class AlarmRingingService : Service() {
         return START_STICKY
     }
 
+    private suspend fun activateRemoteAndHandleResult(
+        alarmId: String,
+        instanceId: String,
+        vibrateEnabled: Boolean,
+        initialVolumeRatio: Float,
+    ) {
+        val result = remoteLifecycleDelegate.activateRemoteRingingInService(
+            alarmId = alarmId,
+            instanceId = instanceId,
+            startAudioAndVibration = {
+                audioController.startWithOutcome(
+                    vibrateEnabled = vibrateEnabled,
+                    initialVolumeRatio = initialVolumeRatio,
+                )
+            },
+        )
+        when (result) {
+            is RemoteServiceActivationResult.ContinueRinging -> {
+                serviceScope.launch(Dispatchers.Main.immediate) {
+                    val state = result.state.copy(isVolumeDucked = initialVolumeRatio < 0.99f)
+                    stateHolder.setActive(state)
+                    acquireBoundedWakeLock(state.autoSilenceAtEpochMs)
+                    scheduleBackupTimeout(state)
+                }
+            }
+            RemoteServiceActivationResult.SwitchToFallbackNotification,
+            RemoteServiceActivationResult.AbortSilence,
+            -> {
+                serviceScope.launch(Dispatchers.Main.immediate) { stopAlarmPlaybackAndSelf() }
+            }
+        }
+    }
+
     private fun beginPlayback(state: ActiveRingingState, initialVolumeRatio: Float) {
         stateHolder.setActive(state)
         acquireBoundedWakeLock(state.autoSilenceAtEpochMs)
@@ -148,6 +204,10 @@ class AlarmRingingService : Service() {
             vibrateEnabled = state.vibrateEnabled,
             initialVolumeRatio = initialVolumeRatio,
         )
+        scheduleBackupTimeout(state)
+    }
+
+    private fun scheduleBackupTimeout(state: ActiveRingingState) {
         timeoutJob?.cancel()
         val remainingMs = (state.autoSilenceAtEpochMs - System.currentTimeMillis()).coerceAtLeast(0L)
         timeoutJob = serviceScope.launch {
@@ -207,6 +267,7 @@ class AlarmRingingService : Service() {
             context: Context,
             state: ActiveRingingState,
             initialVolumeRatio: Float = 1.0f,
+            isRemoteAlarm: Boolean = false,
         ): Intent = Intent(context, AlarmRingingService::class.java).apply {
             action = ACTION_START_RINGING
             putExtra(AlarmActions.EXTRA_ALARM_ID, state.alarmId)
@@ -220,6 +281,7 @@ class AlarmRingingService : Service() {
             putExtra(AlarmActions.EXTRA_VIBRATE_ENABLED, state.vibrateEnabled)
             putExtra(AlarmActions.EXTRA_AUTO_SILENCE_AT_EPOCH_MS, state.autoSilenceAtEpochMs)
             putExtra(AlarmActions.EXTRA_VOLUME_RATIO, initialVolumeRatio)
+            putExtra(AlarmActions.EXTRA_IS_REMOTE_ALARM, isRemoteAlarm)
         }
 
         fun setVolumeRatio(context: Context, ratio: Float) {

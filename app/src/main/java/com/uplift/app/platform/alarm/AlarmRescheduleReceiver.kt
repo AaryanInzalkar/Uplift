@@ -6,6 +6,7 @@ import android.content.Intent
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
+import androidx.work.workDataOf
 
 /**
  * Exported receiver for allowlisted system broadcasts ONLY:
@@ -24,7 +25,9 @@ class AlarmRescheduleReceiver : BroadcastReceiver() {
         val action = intent?.action ?: return
         if (action !in ALLOWED_ACTIONS) return
 
-        val work = OneTimeWorkRequestBuilder<AlarmReconciliationWorker>().build()
+        val work = OneTimeWorkRequestBuilder<AlarmReconciliationWorker>()
+            .setInputData(workDataOf(AlarmReconciliationWorker.KEY_TRIGGER_ACTION to action))
+            .build()
         WorkManager.getInstance(context.applicationContext)
             .enqueueUniqueWork(
                 AlarmReconciliationWorker.UNIQUE_WORK_NAME,

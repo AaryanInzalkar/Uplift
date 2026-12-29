@@ -16,7 +16,8 @@ class AlarmReconciliationWorker @AssistedInject constructor(
 
     override suspend fun doWork(): Result {
         return try {
-            coordinator.reconcileAllEnabledAlarms()
+            val triggerAction = inputData.getString(KEY_TRIGGER_ACTION)
+            coordinator.reconcileAllEnabledAlarms(triggerAction = triggerAction)
             Result.success()
         } catch (_: Throwable) {
             Result.retry()
@@ -25,5 +26,6 @@ class AlarmReconciliationWorker @AssistedInject constructor(
 
     companion object {
         const val UNIQUE_WORK_NAME = "uplift_alarm_reconciliation"
+        const val KEY_TRIGGER_ACTION = "trigger_action"
     }
 }

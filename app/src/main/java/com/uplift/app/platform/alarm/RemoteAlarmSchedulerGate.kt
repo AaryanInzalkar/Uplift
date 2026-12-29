@@ -107,6 +107,27 @@ class RemoteAlarmSchedulerGate @Inject constructor(
         )
     }
 
+    suspend fun scheduleRemoteFollowUpLocked(
+        token: AlarmLockToken,
+        alarm: LocalAlarm,
+        triggerAtEpochMs: Long,
+    ): SchedulingPrecision {
+        lockManager.assertActiveToken(token, alarm.id)
+        require(alarm.alarmType == AlarmType.REMOTE) {
+            "RemoteAlarmSchedulerGate accepts REMOTE alarms only."
+        }
+        if (!permissionChecker.canScheduleExactAlarms()) {
+            return SchedulingPrecision.UNSCHEDULED
+        }
+        return scheduler.scheduleAlarmTrigger(
+            alarmId = alarm.id,
+            alarmRequestCode = alarm.alarmRequestCode,
+            kind = AlarmInstanceKind.FOLLOW_UP,
+            triggerAtEpochMs = triggerAtEpochMs,
+            allowApproximateFallback = false,
+        )
+    }
+
     suspend fun scheduleRemoteRingTimeoutLocked(
         token: AlarmLockToken,
         alarm: LocalAlarm,

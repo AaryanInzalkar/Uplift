@@ -14,6 +14,7 @@ import com.uplift.app.domain.model.AlarmOccurrenceInstance
 import com.uplift.app.domain.model.AlarmPreferences
 import com.uplift.app.domain.model.AlarmRepeatMask
 import com.uplift.app.domain.model.AlarmStatus
+import com.uplift.app.domain.model.AlarmType
 import com.uplift.app.domain.model.AppError
 import com.uplift.app.domain.model.AppResult
 import com.uplift.app.domain.model.LocalAlarm
@@ -85,6 +86,9 @@ class LocalAlarmRepositoryImpl @Inject constructor(
         val existingEntity = draft.id?.let { dao.getAlarm(it) }
         if (draft.id != null && (existingEntity == null || existingEntity.ownerUserId != userId)) {
             return AppResult.Failure(AppError.AlarmNotFound)
+        }
+        if (existingEntity?.alarmType == AlarmType.REMOTE.name) {
+            return AppResult.Failure(AppError.InvalidStateTransition)
         }
 
         val count = dao.countAlarmsForUser(userId)
@@ -187,6 +191,9 @@ class LocalAlarmRepositoryImpl @Inject constructor(
         if (existing.ownerUserId != userId) {
             return AppResult.Failure(AppError.AlarmNotFound)
         }
+        if (existing.alarmType == AlarmType.REMOTE) {
+            return AppResult.Failure(AppError.InvalidStateTransition)
+        }
         val nowInstant = clock.instant()
         val nowMs = nowInstant.toEpochMilli()
 
@@ -271,6 +278,9 @@ class LocalAlarmRepositoryImpl @Inject constructor(
             ?: return AppResult.Failure(AppError.AlarmNotFound)
         if (existing.ownerUserId != userId) {
             return AppResult.Failure(AppError.AlarmNotFound)
+        }
+        if (existing.alarmType == AlarmType.REMOTE) {
+            return AppResult.Failure(AppError.InvalidStateTransition)
         }
         scheduler.cancelAllForAlarm(existing.alarmRequestCode)
         dao.deleteAlarmById(alarmId)

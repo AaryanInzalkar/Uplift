@@ -21,4 +21,5 @@ object AlarmActions {
     const val EXTRA_SNOOZE_COUNT = "extra_snooze_count"
     const val EXTRA_OPEN_ALARM_ID = "extra_open_alarm_id"
     const val EXTRA_VOLUME_RATIO = "extra_volume_ratio"
+    const val EXTRA_IS_REMOTE_ALARM = "extra_is_remote_alarm"
 }
