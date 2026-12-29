@@ -123,6 +123,49 @@ export interface ProjectedRemoteAlarm {
   readonly updated_at: string;
 }
 
+const SENDER_PAGE_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  "action",
+  "mode",
+  "limit",
+  "cursor_created_at",
+  "cursor_id",
+  "window_low_xid",
+  "window_upper_xid",
+  "cursor_xid",
+]);
+
+const MAX_UINT64 = 18446744073709551615n;
+
+function parseUnsigned64Decimal(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!/^[0-9]{1,20}$/.test(trimmed)) return null;
+  const parsed = BigInt(trimmed);
+  if (parsed < 0n || parsed > MAX_UINT64) return null;
+  return parsed.toString();
+}
+
+const STRICT_ISO_TIMESTAMPTZ_REGEX =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-](?:0\d|1[0-5]):[0-5]\d)$/;
+
+function parseStrictIsoTimestamptz(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  const match = STRICT_ISO_TIMESTAMPTZ_REGEX.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (year < 1 || month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return null;
+  const isLeap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysInMonth = [31, isLeap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  if (day < 1 || day > daysInMonth) return null;
+  return trimmed;
+}
+
 function isValidIsoTimestamp(value: unknown): value is string {
   if (typeof value !== "string") return false;
   const trimmed = value.trim();
@@ -431,7 +474,7 @@ export async function handleRemoteAlarmsRequest(req: Request): Promise<Response>
 
     const serviceClient = createServiceClient();
     const rateKey =
-      action === "list" || action === "get" || action === "timeline"
+      action === "list" || action === "list_sender_page" || action === "get" || action === "timeline"
         ? `remote_alarms_read:${actorUserId}`
         : action === "create"
           ? `remote_alarms_create:${actorUserId}`
@@ -727,6 +770,114 @@ export async function handleRemoteAlarmsRequest(req: Request): Promise<Response>
         projectAlarmForViewer(row as unknown as Record<string, unknown>, actorUserId),
       );
       return jsonResponse(sanitizePublicObject({ alarms }));
+    }
+
+    // ------------------------------------------------------------------
+    // 4b. LIST SENDER REMOTE ALARMS PAGE (Migration 007 frozen-window RPC)
+    //     Sender identity is derived exclusively from the verified JWT.
+    // ------------------------------------------------------------------
+    if (action === "list_sender_page") {
+      for (const key of Object.keys(body)) {
+        if (!SENDER_PAGE_ALLOWED_KEYS.has(key)) {
+          return errorResponse(400, "INVALID_REQUEST", "Unexpected field in list_sender_page request.");
+        }
+      }
+
+      const mode = typeof body.mode === "string" ? body.mode.trim().toLowerCase() : "";
+      if (mode !== "base" && mode !== "window") {
+        return errorResponse(400, "INVALID_REQUEST", "mode must be 'base' or 'window'.");
+      }
+
+      let limit = 50;
+      if (body.limit !== undefined && body.limit !== null) {
+        if (typeof body.limit !== "number" || !Number.isInteger(body.limit) || body.limit < 1 || body.limit > 100) {
+          return errorResponse(400, "INVALID_LIMIT", "limit must be an integer between 1 and 100.");
+        }
+        limit = body.limit;
+      }
+
+      let cursorCreatedAt: string | null = null;
+      let cursorId: string | null = null;
+      let windowLowXid: string | null = null;
+      let windowUpperXid: string | null = null;
+      let cursorXid: string | null = null;
+
+      if (mode === "base") {
+        if (
+          (body.window_low_xid !== undefined && body.window_low_xid !== null) ||
+          (body.window_upper_xid !== undefined && body.window_upper_xid !== null) ||
+          (body.cursor_xid !== undefined && body.cursor_xid !== null)
+        ) {
+          return errorResponse(400, "INVALID_REQUEST", "Window parameters are not valid in base mode.");
+        }
+
+        const hasCursorCreatedAt = body.cursor_created_at !== undefined && body.cursor_created_at !== null;
+        const hasCursorId = body.cursor_id !== undefined && body.cursor_id !== null;
+        if (hasCursorCreatedAt !== hasCursorId) {
+          return errorResponse(400, "INVALID_REQUEST", "cursor_created_at and cursor_id must be provided together.");
+        }
+        if (hasCursorCreatedAt) {
+          const parsedCursorCreatedAt = parseStrictIsoTimestamptz(body.cursor_created_at);
+          if (parsedCursorCreatedAt === null || !isValidUuid(body.cursor_id)) {
+            return errorResponse(400, "INVALID_REQUEST", "Invalid base pagination cursor.");
+          }
+          cursorCreatedAt = parsedCursorCreatedAt;
+          cursorId = body.cursor_id.trim().toLowerCase();
+        }
+      } else {
+        if (body.cursor_created_at !== undefined && body.cursor_created_at !== null) {
+          return errorResponse(400, "INVALID_REQUEST", "cursor_created_at is not valid in window mode.");
+        }
+
+        windowLowXid = parseUnsigned64Decimal(body.window_low_xid);
+        if (windowLowXid === null) {
+          return errorResponse(400, "INVALID_REQUEST", "window_low_xid must be an unsigned 64-bit decimal string.");
+        }
+
+        if (body.window_upper_xid !== undefined && body.window_upper_xid !== null) {
+          windowUpperXid = parseUnsigned64Decimal(body.window_upper_xid);
+          if (windowUpperXid === null || BigInt(windowUpperXid) < BigInt(windowLowXid)) {
+            return errorResponse(400, "INVALID_REQUEST", "Invalid window_upper_xid bound.");
+          }
+        }
+
+        const hasCursorXid = body.cursor_xid !== undefined && body.cursor_xid !== null;
+        const hasCursorId = body.cursor_id !== undefined && body.cursor_id !== null;
+        if (hasCursorXid !== hasCursorId) {
+          return errorResponse(400, "INVALID_REQUEST", "cursor_xid and cursor_id must be provided together.");
+        }
+        if (hasCursorXid) {
+          cursorXid = parseUnsigned64Decimal(body.cursor_xid);
+          if (cursorXid === null || !isValidUuid(body.cursor_id)) {
+            return errorResponse(400, "INVALID_REQUEST", "Invalid window pagination cursor.");
+          }
+          if (windowUpperXid === null) {
+            return errorResponse(400, "INVALID_REQUEST", "window_upper_xid is required when cursor_xid is provided.");
+          }
+          if (BigInt(cursorXid) < BigInt(windowLowXid) || BigInt(cursorXid) >= BigInt(windowUpperXid)) {
+            return errorResponse(400, "INVALID_REQUEST", "Window cursor XID is outside the frozen window.");
+          }
+          cursorId = body.cursor_id.trim().toLowerCase();
+        }
+      }
+
+      const { data, error } = await serviceClient.rpc("list_sender_remote_alarms_page_tx", {
+        p_sender_id: actorUserId,
+        p_mode: mode,
+        p_limit: limit,
+        p_cursor_created_at: cursorCreatedAt,
+        p_cursor_id: cursorId,
+        p_window_low_xid: windowLowXid,
+        p_window_upper_xid: windowUpperXid,
+        p_cursor_xid: cursorXid,
+      });
+
+      if (error || !data || typeof data !== "object") {
+        console.error("remote_alarms_list_sender_page_error", { code: error?.code });
+        return toAlarmErrorResponse(error);
+      }
+
+      return jsonResponse(sanitizePublicObject(data as Record<string, unknown>));
     }
 
     // ------------------------------------------------------------------
