@@ -1,3 +1,5 @@
+import groovy.json.JsonSlurper
+import java.io.File
 import java.util.Properties
 
 plugins {
@@ -84,6 +86,62 @@ android {
     }
 }
 
+// Variant-complete Google Services plugin gate:
+// Apply `com.google.gms.google-services` ONLY when every enabled build variant resolves a
+// valid google-services.json matching that variant's exact applicationId. This prevents a
+// debug-only config from breaking release builds and keeps unconfigured builds green.
+fun hasValidGoogleServicesConfig(configFile: File, expectedPackageName: String): Boolean {
+    return try {
+        val root = JsonSlurper().parse(configFile) as? Map<*, *> ?: return false
+        val projectInfo = root["project_info"] as? Map<*, *> ?: return false
+        val projectId = projectInfo["project_id"] as? String ?: return false
+        if (projectId.isBlank()) return false
+
+        val clients = root["client"] as? List<*> ?: return false
+        clients.any { entry ->
+            val client = entry as? Map<*, *>
+            val clientInfo = client?.get("client_info") as? Map<*, *>
+            val mobileSdkAppId = clientInfo?.get("mobilesdk_app_id") as? String
+            val androidInfo = clientInfo?.get("android_client_info") as? Map<*, *>
+            val pkg = androidInfo?.get("package_name") as? String
+            val apiKeys = client?.get("api_key") as? List<*>
+            val hasValidApiKey = apiKeys?.any { keyEntry ->
+                val keyMap = keyEntry as? Map<*, *>
+                val currentKey = keyMap?.get("current_key") as? String
+                currentKey != null && currentKey.isNotBlank()
+            } == true
+            mobileSdkAppId != null && mobileSdkAppId.isNotBlank() && pkg == expectedPackageName && hasValidApiKey
+        }
+    } catch (_: Exception) {
+        false
+    }
+}
+
+val baseAppId = android.defaultConfig.applicationId ?: "com.uplift.app"
+val enabledVariantAppIds = android.buildTypes.map { bt ->
+    val suffix = bt.applicationIdSuffix.orEmpty()
+    bt.name to "$baseAppId$suffix"
+}
+val missingOrInvalidVariants = enabledVariantAppIds.filter { (variantName, expectedAppId) ->
+    val variantConfig = file("src/$variantName/google-services.json")
+    val resolvedConfig = when {
+        variantConfig.isFile -> variantConfig
+        file("google-services.json").isFile -> file("google-services.json")
+        else -> null
+    }
+    resolvedConfig == null || !hasValidGoogleServicesConfig(resolvedConfig, expectedAppId)
+}.map { (variantName, expectedAppId) -> "$variantName ($expectedAppId)" }
+
+if (missingOrInvalidVariants.isEmpty()) {
+    apply(plugin = "com.google.gms.google-services")
+    logger.lifecycle("Google Services plugin applied for all enabled variants: ${enabledVariantAppIds.map { it.first }}")
+} else {
+    logger.lifecycle(
+        "Google Services plugin skipped; missing or invalid google-services.json for variant(s): " +
+            missingOrInvalidVariants.joinToString(", ")
+    )
+}
+
 ksp {
     arg("room.schemaLocation", "$projectDir/schemas")
     arg("room.generateKotlin", "true")
@@ -144,6 +202,10 @@ dependencies {
 
     // Google Tink (Keystore-backed AEAD encryption for session & PKCE storage)
     implementation(libs.tink.android)
+
+    // Firebase Cloud Messaging (Stage 6 Subphase 3.D.1 — firebase-bom 35.3.0 -> firebase-messaging 26.0.3)
+    implementation(platform(libs.firebase.bom))
+    implementation(libs.firebase.messaging)
 
     // Unit testing
     testImplementation(libs.junit)
