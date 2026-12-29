@@ -93,6 +93,32 @@ data class ListRemoteAlarmsRequestDto(
     val limit: Int? = null,
 )
 
+@Serializable
+enum class ListSenderAlarmsPageModeWire(val wireValue: String) {
+    @SerialName("base")
+    BASE("base"),
+
+    @SerialName("window")
+    WINDOW("window"),
+}
+
+@Serializable
+data class ListSenderAlarmsPageRequestDto(
+    val action: String = "list_sender_page",
+    val mode: ListSenderAlarmsPageModeWire,
+    val limit: Int? = null,
+    @SerialName("cursor_created_at")
+    val cursorCreatedAt: String? = null,
+    @SerialName("cursor_id")
+    val cursorId: String? = null,
+    @SerialName("window_low_xid")
+    val windowLowXid: String? = null,
+    @SerialName("window_upper_xid")
+    val windowUpperXid: String? = null,
+    @SerialName("cursor_xid")
+    val cursorXid: String? = null,
+)
+
 // --- remote-alarms responses ---
 
 @Serializable
@@ -192,6 +218,86 @@ data class ProjectedRemoteAlarmDto(
 @Serializable
 data class ListRemoteAlarmsResponseDto(
     val alarms: List<ProjectedRemoteAlarmDto> = emptyList(),
+)
+
+/**
+ * Exact 23 sender-safe fields returned by Migration 007 `list_sender_remote_alarms_page_tx`.
+ * Distinct from [ProjectedRemoteAlarmDto]: emits `role = "sent"`, `stopped_at`, and
+ * `last_change_xid`, and omits recipient-private/redacted reason fields.
+ */
+@Serializable
+data class SenderRemoteAlarmPageItemDto(
+    @SerialName("alarm_id")
+    val alarmId: String,
+    val role: String,
+    @SerialName("requested_by_user_id")
+    val requestedByUserId: String,
+    @SerialName("recipient_user_id")
+    val recipientUserId: String,
+    @SerialName("circle_id")
+    val circleId: String? = null,
+    @SerialName("scheduled_at")
+    val scheduledAt: String,
+    @SerialName("timezone_id")
+    val timezoneId: String,
+    val label: String? = null,
+    @SerialName("confirmation_method")
+    val confirmationMethod: String,
+    val status: String,
+    @SerialName("state_version")
+    val stateVersion: Long,
+    @SerialName("request_expires_at")
+    val requestExpiresAt: String? = null,
+    @SerialName("device_scheduled_at")
+    val deviceScheduledAt: String? = null,
+    @SerialName("follow_up_enabled")
+    val followUpEnabled: Boolean,
+    @SerialName("follow_up_delay_minutes")
+    val followUpDelayMinutes: Int? = null,
+    @SerialName("triggered_at")
+    val triggeredAt: String? = null,
+    @SerialName("stopped_at")
+    val stoppedAt: String? = null,
+    @SerialName("confirmed_at")
+    val confirmedAt: String? = null,
+    @SerialName("cancellation_requested_at")
+    val cancellationRequestedAt: String? = null,
+    @SerialName("cancelled_at")
+    val cancelledAt: String? = null,
+    @SerialName("created_at")
+    val createdAt: String,
+    @SerialName("updated_at")
+    val updatedAt: String,
+    @SerialName("last_change_xid")
+    val lastChangeXid: String,
+)
+
+@Serializable
+data class SenderAlarmPageCursorDto(
+    @SerialName("created_at")
+    val createdAt: String? = null,
+    val xid: String? = null,
+    val id: String,
+)
+
+@Serializable
+data class ListSenderAlarmsPageResponseDto(
+    val mode: String,
+    val alarms: List<SenderRemoteAlarmPageItemDto> = emptyList(),
+    @SerialName("has_more")
+    val hasMore: Boolean,
+    @SerialName("next_cursor")
+    val nextCursor: SenderAlarmPageCursorDto? = null,
+    @SerialName("base_xmin")
+    val baseXmin: String? = null,
+    @SerialName("p1_end_xmax")
+    val p1EndXmax: String? = null,
+    @SerialName("window_low_xid")
+    val windowLowXid: String? = null,
+    @SerialName("window_upper_xid")
+    val windowUpperXid: String? = null,
+    @SerialName("current_snapshot_xmin")
+    val currentSnapshotXmin: String? = null,
 )
 
 @Serializable

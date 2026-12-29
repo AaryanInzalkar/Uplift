@@ -8,6 +8,11 @@ import com.uplift.app.core.security.BarrierStateStore
 import com.uplift.app.data.remote.dto.CreateRemoteAlarmRequestDto
 import com.uplift.app.data.remote.dto.GrantOrUpdateAlarmPermissionRequestDto
 import com.uplift.app.data.remote.dto.ListRemoteAlarmsRequestDto
+import com.uplift.app.data.remote.dto.ListSenderAlarmsPageModeWire
+import com.uplift.app.data.remote.dto.ListSenderAlarmsPageRequestDto
+import com.uplift.app.data.remote.dto.ListSenderAlarmsPageResponseDto
+import com.uplift.app.data.remote.dto.SenderAlarmPageCursorDto
+import com.uplift.app.data.remote.dto.SenderRemoteAlarmPageItemDto
 import com.uplift.app.data.remote.dto.RegisterDeviceRequestDto
 import com.uplift.app.data.remote.dto.RemoteAlarmListRoleWire
 import com.uplift.app.data.remote.dto.RemoteAlarmStatusWire
@@ -821,5 +826,829 @@ class Stage6ApiClientsTest {
         assertTrue(safetyApi.unblock(peerId) is AppResult.Success)
         assertTrue(safetyApi.mute(peerId) is AppResult.Success)
         assertTrue(safetyApi.unmute(peerId) is AppResult.Success)
+    }
+
+    // ------------------------------------------------------------------
+    // Stage 6 Subphase 3.E-Pre: listSenderAlarmsPage & Full-Refresh Fetcher
+    // ------------------------------------------------------------------
+
+    private fun senderPageItem(
+        alarmId: String,
+        senderId: String = "11111111-1111-4111-8111-111111111111",
+        recipientId: String = "22222222-2222-4222-8222-222222222222",
+        circleId: String? = "33333333-3333-4333-8333-333333333333",
+        createdAt: String = "2026-12-27T01:00:00Z",
+        updatedAt: String = createdAt,
+        status: String = "scheduled",
+        stateVersion: Long = 1L,
+        lastChangeXid: String = "100",
+        label: String? = "Alarm",
+    ) = SenderRemoteAlarmPageItemDto(
+        alarmId = alarmId,
+        role = "sent",
+        requestedByUserId = senderId,
+        recipientUserId = recipientId,
+        circleId = circleId,
+        scheduledAt = "2026-12-28T07:00:00Z",
+        timezoneId = "UTC",
+        label = label,
+        confirmationMethod = "slide",
+        status = status,
+        stateVersion = stateVersion,
+        requestExpiresAt = "2026-12-28T06:55:00Z",
+        deviceScheduledAt = "2026-12-27T01:00:01Z",
+        followUpEnabled = false,
+        followUpDelayMinutes = null,
+        triggeredAt = null,
+        stoppedAt = null,
+        confirmedAt = null,
+        cancellationRequestedAt = null,
+        cancelledAt = null,
+        createdAt = createdAt,
+        updatedAt = updatedAt,
+        lastChangeXid = lastChangeXid,
+    )
+
+    private class ScriptedSenderPageApi(
+        private val responder: (Int, ListSenderAlarmsPageRequestDto) -> AppResult<ListSenderAlarmsPageResponseDto>,
+    ) : RemoteAlarmApi {
+        val requests = mutableListOf<ListSenderAlarmsPageRequestDto>()
+        override suspend fun listSenderAlarmsPage(
+            request: ListSenderAlarmsPageRequestDto,
+        ): AppResult<ListSenderAlarmsPageResponseDto> {
+            val idx = requests.size
+            requests += request
+            return responder(idx, request)
+        }
+
+        override suspend fun createRemoteAlarm(request: CreateRemoteAlarmRequestDto) = error("unused")
+        override suspend fun cancelRemoteAlarm(alarmId: String) = error("unused")
+        override suspend fun retryFailedRemoteAlarm(alarmId: String, deviceId: String) = error("unused")
+        override suspend fun listRemoteAlarms(request: ListRemoteAlarmsRequestDto) = error("unused")
+        override suspend fun getRemoteAlarm(alarmId: String) = error("unused")
+        override suspend fun getAlarmTimeline(alarmId: String) = error("unused")
+    }
+
+    @Test
+    fun remoteAlarmApi_listSenderAlarmsPage_validatesRequestsAndDecodesResponse() = runTest {
+        val senderId = "11111111-1111-4111-8111-111111111111"
+        val recipientId = "22222222-2222-4222-8222-222222222222"
+        val alarmId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        val transport = FakeEdgeFunctionTransport { _ ->
+            val body = """
+                {
+                  "mode": "base",
+                  "alarms": [{
+                    "alarm_id": "$alarmId",
+                    "role": "sent",
+                    "requested_by_user_id": "$senderId",
+                    "recipient_user_id": "$recipientId",
+                    "circle_id": null,
+                    "scheduled_at": "2026-12-28T07:00:00Z",
+                    "timezone_id": "UTC",
+                    "label": "Wake",
+                    "confirmation_method": "slide",
+                    "status": "scheduled",
+                    "state_version": 2,
+                    "follow_up_enabled": false,
+                    "created_at": "2026-12-27T01:00:00Z",
+                    "updated_at": "2026-12-27T01:00:01Z",
+                    "last_change_xid": "105"
+                  }],
+                  "has_more": true,
+                  "next_cursor": { "created_at": "2026-12-27T01:00:00Z", "id": "$alarmId" },
+                  "base_xmin": "100",
+                  "p1_end_xmax": null,
+                  "window_low_xid": null,
+                  "window_upper_xid": null,
+                  "current_snapshot_xmin": "100"
+                }
+            """.trimIndent()
+            AppResult.Success(EdgeFunctionHttpResponse(200, body))
+        }
+        val api = RemoteAlarmApiImpl(transport, edgeJson)
+
+        // Pre-flight rejections never hit transport
+        val badRequests = listOf(
+            ListSenderAlarmsPageRequestDto(mode = ListSenderAlarmsPageModeWire.BASE, limit = 0),
+            ListSenderAlarmsPageRequestDto(mode = ListSenderAlarmsPageModeWire.BASE, limit = 101),
+            ListSenderAlarmsPageRequestDto(mode = ListSenderAlarmsPageModeWire.BASE, windowLowXid = "1"),
+            ListSenderAlarmsPageRequestDto(mode = ListSenderAlarmsPageModeWire.BASE, cursorCreatedAt = "2026-12-27T01:00:00Z"),
+            ListSenderAlarmsPageRequestDto(mode = ListSenderAlarmsPageModeWire.WINDOW, cursorCreatedAt = "2026-12-27T01:00:00Z", windowLowXid = "1"),
+            ListSenderAlarmsPageRequestDto(mode = ListSenderAlarmsPageModeWire.WINDOW, windowLowXid = "-1"),
+            ListSenderAlarmsPageRequestDto(mode = ListSenderAlarmsPageModeWire.WINDOW, windowLowXid = "18446744073709551616"),
+            ListSenderAlarmsPageRequestDto(mode = ListSenderAlarmsPageModeWire.WINDOW, windowLowXid = "200", windowUpperXid = "100"),
+            ListSenderAlarmsPageRequestDto(mode = ListSenderAlarmsPageModeWire.WINDOW, windowLowXid = "100", cursorXid = "100", cursorId = alarmId),
+        )
+        for (bad in badRequests) {
+            assertTrue("Expected Validation failure for $bad", api.listSenderAlarmsPage(bad) is AppResult.Failure)
+        }
+        assertEquals(0, transport.calls.size)
+
+        val ok = api.listSenderAlarmsPage(
+            ListSenderAlarmsPageRequestDto(mode = ListSenderAlarmsPageModeWire.BASE, limit = 1),
+        )
+        assertTrue(ok is AppResult.Success)
+        val resp = (ok as AppResult.Success).data
+        assertEquals("base", resp.mode)
+        assertEquals("100", resp.baseXmin)
+        assertTrue(resp.hasMore)
+        assertEquals(1, resp.alarms.size)
+        assertEquals("105", resp.alarms[0].lastChangeXid)
+        assertEquals("sent", resp.alarms[0].role)
+        assertEquals("list_sender_page", transport.calls[0].bodyAsJsonObject()["action"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun senderFetcher_emptyResultAndMultiPageMergeWithConcurrentUpdates() = runTest {
+        val senderId = "11111111-1111-4111-8111-111111111111"
+        // Empty result
+        val emptyApi = ScriptedSenderPageApi { _, req ->
+            when (req.mode) {
+                ListSenderAlarmsPageModeWire.BASE -> AppResult.Success(
+                    ListSenderAlarmsPageResponseDto(
+                        mode = "base",
+                        alarms = emptyList(),
+                        hasMore = false,
+                        baseXmin = "500",
+                        p1EndXmax = "505",
+                    ),
+                )
+                ListSenderAlarmsPageModeWire.WINDOW -> AppResult.Success(
+                    ListSenderAlarmsPageResponseDto(
+                        mode = "window",
+                        alarms = emptyList(),
+                        hasMore = false,
+                        windowLowXid = "500",
+                        windowUpperXid = "510",
+                    ),
+                )
+            }
+        }
+        val emptyRes = SenderAlarmFullRefreshFetcher(emptyApi).fetchCompleteAuthoritativeSnapshot(senderId)
+        assertTrue(emptyRes is AppResult.Success)
+        val emptySnap = (emptyRes as AppResult.Success).data
+        assertTrue(emptySnap.alarms.isEmpty())
+        assertEquals(1, emptySnap.basePagesFetched)
+        assertEquals(1, emptySnap.windowPagesFetched)
+
+        // Multi-page base + multi-page frozen window with concurrent insert, higher state_version
+        // with lower XID (circle_id -> null), and lower state_version with higher XID retained.
+        val id1 = "aaaaaaaa-aaaa-4aaa-8aaa-000000000001"
+        val id2 = "aaaaaaaa-aaaa-4aaa-8aaa-000000000002"
+        val id3 = "aaaaaaaa-aaaa-4aaa-8aaa-000000000003"
+        val idNew = "aaaaaaaa-aaaa-4aaa-8aaa-000000000004"
+        val row1Base = senderPageItem(id1, createdAt = "2026-12-27T03:00:00Z", status = "scheduled", stateVersion = 1, lastChangeXid = "502")
+        val row2Base = senderPageItem(id2, createdAt = "2026-12-27T02:00:00Z", status = "scheduled", stateVersion = 2, lastChangeXid = "505")
+        val row3Base = senderPageItem(id3, createdAt = "2026-12-27T01:00:00Z", status = "scheduled", stateVersion = 2, lastChangeXid = "503")
+        val row2CircleNull = row2Base.copy(circleId = null, stateVersion = 3, lastChangeXid = "501") // higher version, lower XID
+        val row1Updated = row1Base.copy(status = "cancel_requested", stateVersion = 2, lastChangeXid = "506")
+        val row3StaleHigherXid = row3Base.copy(status = "pending_device", stateVersion = 1, lastChangeXid = "507") // lower version, higher XID
+        val rowNew = senderPageItem(idNew, createdAt = "2026-12-27T04:00:00Z", status = "pending_device", stateVersion = 1, lastChangeXid = "508")
+
+        val multiApi = ScriptedSenderPageApi { idx, _ ->
+            when (idx) {
+                0 -> AppResult.Success(
+                    ListSenderAlarmsPageResponseDto(
+                        mode = "base",
+                        alarms = listOf(row1Base, row2Base),
+                        hasMore = true,
+                        nextCursor = SenderAlarmPageCursorDto(createdAt = row2Base.createdAt, id = id2),
+                        baseXmin = "500",
+                    ),
+                )
+                1 -> AppResult.Success(
+                    ListSenderAlarmsPageResponseDto(
+                        mode = "base",
+                        alarms = listOf(row3Base),
+                        hasMore = false,
+                        p1EndXmax = "509",
+                    ),
+                )
+                2 -> AppResult.Success(
+                    ListSenderAlarmsPageResponseDto(
+                        mode = "window",
+                        alarms = listOf(row2CircleNull, row1Updated),
+                        hasMore = true,
+                        nextCursor = SenderAlarmPageCursorDto(xid = "506", id = id1),
+                        windowLowXid = "500",
+                        windowUpperXid = "510",
+                    ),
+                )
+                3 -> AppResult.Success(
+                    ListSenderAlarmsPageResponseDto(
+                        mode = "window",
+                        alarms = listOf(row3StaleHigherXid, rowNew),
+                        hasMore = false,
+                        windowLowXid = "500",
+                        windowUpperXid = "510",
+                    ),
+                )
+                else -> error("Unexpected call $idx")
+            }
+        }
+
+        val multiRes = SenderAlarmFullRefreshFetcher(multiApi).fetchCompleteAuthoritativeSnapshot(senderId, pageSize = 2)
+        assertTrue(multiRes is AppResult.Success)
+        val snap = (multiRes as AppResult.Success).data
+        assertEquals(4, snap.alarms.size)
+        val byId = snap.alarms.associateBy { it.alarmId }
+        assertEquals("cancel_requested", byId[id1]?.status)
+        assertEquals(2L, byId[id1]?.stateVersion)
+        assertNull(byId[id2]?.circleId)
+        assertEquals(3L, byId[id2]?.stateVersion)
+        assertEquals("501", byId[id2]?.lastChangeXid)
+        assertEquals("scheduled", byId[id3]?.status)
+        assertEquals(2L, byId[id3]?.stateVersion)
+        assertEquals("503", byId[id3]?.lastChangeXid)
+        assertEquals("pending_device", byId[idNew]?.status)
+        // Confirm pinned window bounds passed on Phase 2 page 2
+        assertEquals("500", multiApi.requests[3].windowLowXid)
+        assertEquals("510", multiApi.requests[3].windowUpperXid)
+    }
+
+    @Test
+    fun senderFetcher_b1CanonicalRevisionAndOptionalTimestampContract() = runTest {
+        val senderId = "11111111-1111-4111-8111-111111111111"
+        val id1 = "aaaaaaaa-aaaa-4aaa-8aaa-000000000001"
+        val baseRow = senderPageItem(
+            alarmId = id1,
+            createdAt = "2026-12-27T02:00:00Z",
+            updatedAt = "2026-12-27T02:00:00Z",
+            status = "scheduled",
+            stateVersion = 2L,
+            lastChangeXid = "505",
+        )
+
+        // 1. Higher state_version with lower XID replaces.
+        val higherVerLowerXid = ScriptedSenderPageApi { idx, _ ->
+            when (idx) {
+                0 -> AppResult.Success(ListSenderAlarmsPageResponseDto("base", listOf(baseRow), false, baseXmin = "500", p1EndXmax = "510"))
+                else -> AppResult.Success(
+                    ListSenderAlarmsPageResponseDto(
+                        "window",
+                        listOf(baseRow.copy(status = "cancel_requested", circleId = null, stateVersion = 3L, lastChangeXid = "501")),
+                        false,
+                        windowLowXid = "500",
+                        windowUpperXid = "510",
+                    ),
+                )
+            }
+        }
+        val replaced = (SenderAlarmFullRefreshFetcher(higherVerLowerXid).fetchCompleteAuthoritativeSnapshot(senderId) as AppResult.Success).data
+        assertEquals(3L, replaced.alarms.single().stateVersion)
+        assertEquals("501", replaced.alarms.single().lastChangeXid)
+        assertNull(replaced.alarms.single().circleId)
+
+        // 2. Lower state_version with higher XID retains existing row.
+        val lowerVerHigherXid = ScriptedSenderPageApi { idx, _ ->
+            when (idx) {
+                0 -> AppResult.Success(ListSenderAlarmsPageResponseDto("base", listOf(baseRow), false, baseXmin = "500", p1EndXmax = "510"))
+                else -> AppResult.Success(
+                    ListSenderAlarmsPageResponseDto(
+                        "window",
+                        listOf(baseRow.copy(status = "pending_device", stateVersion = 1L, lastChangeXid = "508")),
+                        false,
+                        windowLowXid = "500",
+                        windowUpperXid = "510",
+                    ),
+                )
+            }
+        }
+        val retained = (SenderAlarmFullRefreshFetcher(lowerVerHigherXid).fetchCompleteAuthoritativeSnapshot(senderId) as AppResult.Success).data
+        assertEquals(2L, retained.alarms.single().stateVersion)
+        assertEquals("scheduled", retained.alarms.single().status)
+        assertEquals("505", retained.alarms.single().lastChangeXid)
+
+        // 3. Equal state_version with equivalent offsets (+00:00 vs Z) and trimmed fields deduplicates.
+        val equivalentVariant = baseRow.copy(
+            timezoneId = " UTC ",
+            confirmationMethod = " slide ",
+            circleId = baseRow.circleId?.uppercase(),
+            scheduledAt = "2026-12-28T07:00:00+00:00",
+            createdAt = "2026-12-27T02:00:00+00:00",
+            updatedAt = "2026-12-27T02:00:00+00:00",
+            requestExpiresAt = "2026-12-28T06:55:00+00:00",
+            deviceScheduledAt = "2026-12-27T01:00:01+00:00",
+        )
+        val eqDedup = ScriptedSenderPageApi { idx, _ ->
+            when (idx) {
+                0 -> AppResult.Success(ListSenderAlarmsPageResponseDto("base", listOf(baseRow), false, baseXmin = "500", p1EndXmax = "510"))
+                else -> AppResult.Success(ListSenderAlarmsPageResponseDto("window", listOf(equivalentVariant), false, windowLowXid = "500", windowUpperXid = "510"))
+            }
+        }
+        assertTrue(SenderAlarmFullRefreshFetcher(eqDedup).fetchCompleteAuthoritativeSnapshot(senderId) is AppResult.Success)
+
+        // 4. Equal state_version with ANY sender-safe field mismatch fails closed (including circleId, status, label, optional timestamp, updatedAt, lastChangeXid).
+        val mismatches = listOf(
+            baseRow.copy(circleId = null),
+            baseRow.copy(status = "cancelled"),
+            baseRow.copy(label = "DIFF"),
+            baseRow.copy(triggeredAt = "2026-12-28T07:00:01Z"),
+            baseRow.copy(updatedAt = "2026-12-27T02:00:05Z"),
+            baseRow.copy(lastChangeXid = "506"),
+        )
+        for (mismatch in mismatches) {
+            val api = ScriptedSenderPageApi { idx, _ ->
+                when (idx) {
+                    0 -> AppResult.Success(ListSenderAlarmsPageResponseDto("base", listOf(baseRow), false, baseXmin = "500", p1EndXmax = "510"))
+                    else -> AppResult.Success(ListSenderAlarmsPageResponseDto("window", listOf(mismatch), false, windowLowXid = "500", windowUpperXid = "510"))
+                }
+            }
+            assertTrue(
+                "Expected failure for equal-version mismatch $mismatch",
+                SenderAlarmFullRefreshFetcher(api).fetchCompleteAuthoritativeSnapshot(senderId) is AppResult.Failure,
+            )
+        }
+
+        // 5. All 7 optional timestamps reject blank and malformed non-null values.
+        val badOptionalRows = listOf(
+            baseRow.copy(requestExpiresAt = ""),
+            baseRow.copy(requestExpiresAt = "bad-ts"),
+            baseRow.copy(deviceScheduledAt = "   "),
+            baseRow.copy(deviceScheduledAt = "2026-13-40"),
+            baseRow.copy(triggeredAt = ""),
+            baseRow.copy(triggeredAt = "not-iso"),
+            baseRow.copy(stoppedAt = " "),
+            baseRow.copy(stoppedAt = "yesterday"),
+            baseRow.copy(confirmedAt = ""),
+            baseRow.copy(confirmedAt = "12345"),
+            baseRow.copy(cancellationRequestedAt = "   "),
+            baseRow.copy(cancellationRequestedAt = "invalid"),
+            baseRow.copy(cancelledAt = ""),
+            baseRow.copy(cancelledAt = "nope"),
+        )
+        for (badRow in badOptionalRows) {
+            val api = ScriptedSenderPageApi { _, _ ->
+                AppResult.Success(ListSenderAlarmsPageResponseDto("base", listOf(badRow), false, baseXmin = "500", p1EndXmax = "510"))
+            }
+            assertTrue(
+                "Expected failure for invalid optional timestamp in $badRow",
+                SenderAlarmFullRefreshFetcher(api).fetchCompleteAuthoritativeSnapshot(senderId) is AppResult.Failure,
+            )
+        }
+
+        // 6. Distinct invalid non-null timestamps never compare equal.
+        assertTrue(SenderAlarmRevisionContract.sameOptionalInstant(null, null))
+        assertTrue(SenderAlarmRevisionContract.sameOptionalInstant("2026-12-28T07:00:00Z", "2026-12-28T07:00:00+00:00"))
+        assertFalse(SenderAlarmRevisionContract.sameOptionalInstant("bad-a", "bad-b"))
+        assertFalse(SenderAlarmRevisionContract.sameOptionalInstant("bad-a", "bad-a"))
+        assertFalse(SenderAlarmRevisionContract.sameOptionalInstant("", "   "))
+        assertFalse(SenderAlarmRevisionContract.sameOptionalInstant(null, "2026-12-28T07:00:00Z"))
+    }
+
+    @Test
+    fun senderFetcher_rejectsContradictoryDuplicatesDriftErrorsAndRestartsCleanlyOnRetry() = runTest {
+        val senderId = "11111111-1111-4111-8111-111111111111"
+        val otherSender = "99999999-9999-4999-8999-999999999999"
+        val id1 = "aaaaaaaa-aaaa-4aaa-8aaa-000000000001"
+        val id2 = "aaaaaaaa-aaaa-4aaa-8aaa-000000000002"
+        val row1 = senderPageItem(id1, createdAt = "2026-12-27T02:00:00Z", status = "scheduled", stateVersion = 1, lastChangeXid = "501")
+        val row2 = senderPageItem(id2, createdAt = "2026-12-27T01:00:00Z", status = "scheduled", stateVersion = 1, lastChangeXid = "502")
+
+        // 1. Contradictory equal (state_version, last_change_xid)
+        val clashSameXid = ScriptedSenderPageApi { idx, _ ->
+            when (idx) {
+                0 -> AppResult.Success(ListSenderAlarmsPageResponseDto("base", listOf(row1), false, baseXmin = "500", p1EndXmax = "510"))
+                else -> AppResult.Success(ListSenderAlarmsPageResponseDto("window", listOf(row1.copy(label = "TAMPERED")), false, windowLowXid = "500", windowUpperXid = "510"))
+            }
+        }
+        assertTrue(SenderAlarmFullRefreshFetcher(clashSameXid).fetchCompleteAuthoritativeSnapshot(senderId) is AppResult.Failure)
+
+        // 2. Contradictory status for equal state_version with higher XID
+        val clashStatus = ScriptedSenderPageApi { idx, _ ->
+            when (idx) {
+                0 -> AppResult.Success(ListSenderAlarmsPageResponseDto("base", listOf(row1), false, baseXmin = "500", p1EndXmax = "510"))
+                else -> AppResult.Success(ListSenderAlarmsPageResponseDto("window", listOf(row1.copy(status = "cancelled", lastChangeXid = "505")), false, windowLowXid = "500", windowUpperXid = "510"))
+            }
+        }
+        assertTrue(SenderAlarmFullRefreshFetcher(clashStatus).fetchCompleteAuthoritativeSnapshot(senderId) is AppResult.Failure)
+
+        // 3. Snapshot drift (window_upper_xid changes on page 2)
+        val driftApi = ScriptedSenderPageApi { idx, _ ->
+            when (idx) {
+                0 -> AppResult.Success(ListSenderAlarmsPageResponseDto("base", listOf(row1), false, baseXmin = "500", p1EndXmax = "510"))
+                1 -> AppResult.Success(ListSenderAlarmsPageResponseDto("window", listOf(row1), true, SenderAlarmPageCursorDto(xid = "501", id = id1), windowLowXid = "500", windowUpperXid = "510"))
+                else -> AppResult.Success(ListSenderAlarmsPageResponseDto("window", listOf(row2), false, windowLowXid = "500", windowUpperXid = "511"))
+            }
+        }
+        assertTrue(SenderAlarmFullRefreshFetcher(driftApi).fetchCompleteAuthoritativeSnapshot(senderId) is AppResult.Failure)
+
+        // 4. Repeated / non-progressing cursor & out-of-window XID & cross-sender row
+        val badCursorApi = ScriptedSenderPageApi { idx, _ ->
+            when (idx) {
+                0 -> AppResult.Success(ListSenderAlarmsPageResponseDto("base", listOf(row1), true, SenderAlarmPageCursorDto(createdAt = row1.createdAt, id = id1), baseXmin = "500"))
+                else -> AppResult.Success(ListSenderAlarmsPageResponseDto("base", listOf(row1), true, SenderAlarmPageCursorDto(createdAt = row1.createdAt, id = id1)))
+            }
+        }
+        assertTrue(SenderAlarmFullRefreshFetcher(badCursorApi).fetchCompleteAuthoritativeSnapshot(senderId) is AppResult.Failure)
+
+        val outOfWindowApi = ScriptedSenderPageApi { idx, _ ->
+            when (idx) {
+                0 -> AppResult.Success(ListSenderAlarmsPageResponseDto("base", listOf(row1), false, baseXmin = "500", p1EndXmax = "510"))
+                else -> AppResult.Success(ListSenderAlarmsPageResponseDto("window", listOf(row1.copy(lastChangeXid = "510")), false, windowLowXid = "500", windowUpperXid = "510"))
+            }
+        }
+        assertTrue(SenderAlarmFullRefreshFetcher(outOfWindowApi).fetchCompleteAuthoritativeSnapshot(senderId) is AppResult.Failure)
+
+        val crossSenderApi = ScriptedSenderPageApi { _, _ ->
+            AppResult.Success(ListSenderAlarmsPageResponseDto("base", listOf(row1.copy(requestedByUserId = otherSender)), false, baseXmin = "500", p1EndXmax = "510"))
+        }
+        assertTrue(SenderAlarmFullRefreshFetcher(crossSenderApi).fetchCompleteAuthoritativeSnapshot(senderId) is AppResult.Failure)
+
+        // 5. Auth / network failure mid-phase discards partial data; retry restarts from base page 1
+        var attempt = 0
+        val failThenRetryApi = ScriptedSenderPageApi { _, req ->
+            attempt++
+            when (attempt) {
+                1 -> AppResult.Success(ListSenderAlarmsPageResponseDto("base", listOf(row1), false, baseXmin = "500", p1EndXmax = "510"))
+                2 -> AppResult.Failure(AppError.Unauthorized)
+                3 -> {
+                    assertEquals(ListSenderAlarmsPageModeWire.BASE, req.mode)
+                    assertNull(req.cursorCreatedAt)
+                    AppResult.Success(ListSenderAlarmsPageResponseDto("base", listOf(row1), false, baseXmin = "520", p1EndXmax = "525"))
+                }
+                else -> AppResult.Success(ListSenderAlarmsPageResponseDto("window", emptyList(), false, windowLowXid = "520", windowUpperXid = "530"))
+            }
+        }
+        val fetcher = SenderAlarmFullRefreshFetcher(failThenRetryApi)
+        assertEquals(AppResult.Failure(AppError.Unauthorized), fetcher.fetchCompleteAuthoritativeSnapshot(senderId))
+        val retryRes = fetcher.fetchCompleteAuthoritativeSnapshot(senderId)
+        assertTrue(retryRes is AppResult.Success)
+        assertEquals("520", (retryRes as AppResult.Success).data.baseXmin)
+        assertEquals(1, (retryRes).data.alarms.size)
+
+        // 6. Max page cap enforced
+        val infiniteBaseApi = ScriptedSenderPageApi { idx, _ ->
+            val ts = "2026-12-27T0${9 - idx}:00:00Z"
+            val id = "aaaaaaaa-aaaa-4aaa-8aaa-00000000000$idx"
+            AppResult.Success(
+                ListSenderAlarmsPageResponseDto(
+                    mode = "base",
+                    alarms = listOf(senderPageItem(id, createdAt = ts, lastChangeXid = "500")),
+                    hasMore = true,
+                    nextCursor = SenderAlarmPageCursorDto(createdAt = ts, id = id),
+                    baseXmin = if (idx == 0) "500" else null,
+                ),
+            )
+        }
+        assertTrue(
+            SenderAlarmFullRefreshFetcher(infiniteBaseApi)
+                .fetchCompleteAuthoritativeSnapshot(senderId, maxPagesPerPhase = 2) is AppResult.Failure,
+        )
+    }
+
+    @Test
+    fun senderFetcher_preservesMicrosecondBaseCursorsAndUuidTieBreaking() = runTest {
+        val senderId = "11111111-1111-4111-8111-111111111111"
+        val recipientId = "22222222-2222-4222-8222-222222222222"
+        val rows = listOf(
+            "dddddddd-0000-4000-8000-000000000001" to "2026-12-27T01:00:00.123456+00:00",
+            "dddddddd-0000-4000-8000-000000000002" to "2026-12-27T01:00:00.123450+00:00",
+            "dddddddd-0000-4000-8000-00000000000f" to "2026-12-27T01:00:00.123100+00:00",
+            "dddddddd-0000-4000-8000-00000000000a" to "2026-12-27T01:00:00.123100+00:00",
+        )
+        var callIndex = 0
+        val transport = FakeEdgeFunctionTransport { _ ->
+            val idx = callIndex++
+            val body = if (idx < rows.size) {
+                val (id, createdAt) = rows[idx]
+                val hasMore = idx < rows.lastIndex
+                val cursorJson = if (hasMore) {
+                    """{"created_at":"$createdAt","id":"$id"}"""
+                } else {
+                    "null"
+                }
+                val baseXmin = if (idx == 0) "\"500\"" else "null"
+                val p1EndXmax = if (hasMore) "null" else "\"505\""
+                """
+                {
+                  "mode": "base",
+                  "alarms": [{
+                    "alarm_id": "$id",
+                    "role": "sent",
+                    "requested_by_user_id": "$senderId",
+                    "recipient_user_id": "$recipientId",
+                    "circle_id": null,
+                    "scheduled_at": "2026-12-28T07:00:00Z",
+                    "timezone_id": "UTC",
+                    "label": "Micro",
+                    "confirmation_method": "maths",
+                    "status": "pending_device",
+                    "state_version": 1,
+                    "follow_up_enabled": false,
+                    "created_at": "$createdAt",
+                    "updated_at": "$createdAt",
+                    "last_change_xid": "500"
+                  }],
+                  "has_more": $hasMore,
+                  "next_cursor": $cursorJson,
+                  "base_xmin": $baseXmin,
+                  "p1_end_xmax": $p1EndXmax,
+                  "window_low_xid": null,
+                  "window_upper_xid": null,
+                  "current_snapshot_xmin": "500"
+                }
+                """.trimIndent()
+            } else {
+                """
+                {
+                  "mode": "window",
+                  "alarms": [],
+                  "has_more": false,
+                  "next_cursor": null,
+                  "base_xmin": null,
+                  "p1_end_xmax": null,
+                  "window_low_xid": "500",
+                  "window_upper_xid": "506",
+                  "current_snapshot_xmin": "506"
+                }
+                """.trimIndent()
+            }
+            AppResult.Success(EdgeFunctionHttpResponse(200, body))
+        }
+
+        val api = RemoteAlarmApiImpl(transport, edgeJson)
+        val result = SenderAlarmFullRefreshFetcher(api)
+            .fetchCompleteAuthoritativeSnapshot(senderId, pageSize = 1)
+        assertTrue(result is AppResult.Success)
+        val snapshot = (result as AppResult.Success).data
+        assertEquals(rows.map { it.first }, snapshot.alarms.map { it.alarmId })
+        assertEquals(4, snapshot.basePagesFetched)
+        assertEquals(1, snapshot.windowPagesFetched)
+
+        // Confirm microsecond precision preserved verbatim on wire for every subsequent base page
+        assertEquals(
+            "2026-12-27T01:00:00.123456+00:00",
+            transport.calls[1].bodyAsJsonObject()["cursor_created_at"]?.jsonPrimitive?.content,
+        )
+        assertEquals(
+            "2026-12-27T01:00:00.123450+00:00",
+            transport.calls[2].bodyAsJsonObject()["cursor_created_at"]?.jsonPrimitive?.content,
+        )
+        assertEquals(
+            "2026-12-27T01:00:00.123100+00:00",
+            transport.calls[3].bodyAsJsonObject()["cursor_created_at"]?.jsonPrimitive?.content,
+        )
+        assertEquals(
+            "dddddddd-0000-4000-8000-00000000000f",
+            transport.calls[3].bodyAsJsonObject()["cursor_id"]?.jsonPrimitive?.content,
+        )
+    }
+
+    @Test
+    fun senderFetcher_rejectsIncompleteSnapshotCoverageAndRestartsOnRetry() = runTest {
+        val senderId = "11111111-1111-4111-8111-111111111111"
+        val row1 = senderPageItem(
+            alarmId = "aaaaaaaa-aaaa-4aaa-8aaa-000000000001",
+            createdAt = "2026-12-27T02:00:00Z",
+            lastChangeXid = "99",
+        )
+        val rowMissed = senderPageItem(
+            alarmId = "aaaaaaaa-aaaa-4aaa-8aaa-000000000002",
+            createdAt = "2026-12-27T03:00:00Z",
+            lastChangeXid = "105",
+        )
+
+        // Long-running tx holds pg_snapshot_xmin = 100 across Phase 1 (p1_end_xmax = 106) and Phase 2 page 1
+        for (lowUpper in listOf("100", "105")) {
+            val incompleteApi = ScriptedSenderPageApi { idx, _ ->
+                when (idx) {
+                    0 -> AppResult.Success(
+                        ListSenderAlarmsPageResponseDto(
+                            mode = "base",
+                            alarms = listOf(row1),
+                            hasMore = false,
+                            baseXmin = "100",
+                            p1EndXmax = "106",
+                        ),
+                    )
+                    else -> AppResult.Success(
+                        ListSenderAlarmsPageResponseDto(
+                            mode = "window",
+                            alarms = emptyList(),
+                            hasMore = false,
+                            windowLowXid = "100",
+                            windowUpperXid = lowUpper,
+                        ),
+                    )
+                }
+            }
+            val failed = SenderAlarmFullRefreshFetcher(incompleteApi)
+                .fetchCompleteAuthoritativeSnapshot(senderId)
+            assertTrue("Expected failure when window_upper_xid=$lowUpper < p1_end_xmax=106", failed is AppResult.Failure)
+        }
+
+        // Retry restarts from base page 1 and succeeds once window_upper_xid >= p1_end_xmax
+        var attempt = 0
+        val retryApi = ScriptedSenderPageApi { _, req ->
+            attempt++
+            when (attempt) {
+                1 -> AppResult.Success(
+                    ListSenderAlarmsPageResponseDto(
+                        mode = "base",
+                        alarms = listOf(row1),
+                        hasMore = false,
+                        baseXmin = "100",
+                        p1EndXmax = "106",
+                    ),
+                )
+                2 -> AppResult.Success(
+                    ListSenderAlarmsPageResponseDto(
+                        mode = "window",
+                        alarms = emptyList(),
+                        hasMore = false,
+                        windowLowXid = "100",
+                        windowUpperXid = "100",
+                    ),
+                )
+                3 -> {
+                    assertEquals(ListSenderAlarmsPageModeWire.BASE, req.mode)
+                    assertNull(req.cursorCreatedAt)
+                    assertNull(req.cursorId)
+                    AppResult.Success(
+                        ListSenderAlarmsPageResponseDto(
+                            mode = "base",
+                            alarms = listOf(row1),
+                            hasMore = false,
+                            baseXmin = "100",
+                            p1EndXmax = "106",
+                        ),
+                    )
+                }
+                else -> AppResult.Success(
+                    ListSenderAlarmsPageResponseDto(
+                        mode = "window",
+                        alarms = listOf(rowMissed),
+                        hasMore = false,
+                        windowLowXid = "100",
+                        windowUpperXid = "106",
+                    ),
+                )
+            }
+        }
+        val fetcher = SenderAlarmFullRefreshFetcher(retryApi)
+        assertTrue(fetcher.fetchCompleteAuthoritativeSnapshot(senderId) is AppResult.Failure)
+        val ok = fetcher.fetchCompleteAuthoritativeSnapshot(senderId)
+        assertTrue(ok is AppResult.Success)
+        assertEquals(2, (ok as AppResult.Success).data.alarms.size)
+        assertEquals("106", ok.data.windowUpperXid)
+    }
+
+    @Test
+    fun senderFetcher_rejectsMismatchedNextCursorInBaseAndWindowModes() = runTest {
+        val senderId = "11111111-1111-4111-8111-111111111111"
+        val id1 = "aaaaaaaa-aaaa-4aaa-8aaa-000000000002"
+        val idOther = "aaaaaaaa-aaaa-4aaa-8aaa-000000000001"
+        val row1 = senderPageItem(id1, createdAt = "2026-12-27T02:00:00Z", lastChangeXid = "501")
+
+        val baseShiftedTs = ScriptedSenderPageApi { _, _ ->
+            AppResult.Success(
+                ListSenderAlarmsPageResponseDto(
+                    mode = "base",
+                    alarms = listOf(row1),
+                    hasMore = true,
+                    nextCursor = SenderAlarmPageCursorDto(createdAt = "2026-12-27T01:59:59Z", id = id1),
+                    baseXmin = "500",
+                ),
+            )
+        }
+        assertTrue(SenderAlarmFullRefreshFetcher(baseShiftedTs).fetchCompleteAuthoritativeSnapshot(senderId) is AppResult.Failure)
+
+        val baseShiftedId = ScriptedSenderPageApi { _, _ ->
+            AppResult.Success(
+                ListSenderAlarmsPageResponseDto(
+                    mode = "base",
+                    alarms = listOf(row1),
+                    hasMore = true,
+                    nextCursor = SenderAlarmPageCursorDto(createdAt = row1.createdAt, id = idOther),
+                    baseXmin = "500",
+                ),
+            )
+        }
+        assertTrue(SenderAlarmFullRefreshFetcher(baseShiftedId).fetchCompleteAuthoritativeSnapshot(senderId) is AppResult.Failure)
+
+        val windowShiftedXid = ScriptedSenderPageApi { idx, _ ->
+            when (idx) {
+                0 -> AppResult.Success(ListSenderAlarmsPageResponseDto("base", listOf(row1), false, baseXmin = "500", p1EndXmax = "510"))
+                else -> AppResult.Success(
+                    ListSenderAlarmsPageResponseDto(
+                        mode = "window",
+                        alarms = listOf(row1),
+                        hasMore = true,
+                        nextCursor = SenderAlarmPageCursorDto(xid = "502", id = id1),
+                        windowLowXid = "500",
+                        windowUpperXid = "510",
+                    ),
+                )
+            }
+        }
+        assertTrue(SenderAlarmFullRefreshFetcher(windowShiftedXid).fetchCompleteAuthoritativeSnapshot(senderId) is AppResult.Failure)
+
+        val windowShiftedId = ScriptedSenderPageApi { idx, _ ->
+            when (idx) {
+                0 -> AppResult.Success(ListSenderAlarmsPageResponseDto("base", listOf(row1), false, baseXmin = "500", p1EndXmax = "510"))
+                else -> AppResult.Success(
+                    ListSenderAlarmsPageResponseDto(
+                        mode = "window",
+                        alarms = listOf(row1),
+                        hasMore = true,
+                        nextCursor = SenderAlarmPageCursorDto(xid = "501", id = idOther),
+                        windowLowXid = "500",
+                        windowUpperXid = "510",
+                    ),
+                )
+            }
+        }
+        assertTrue(SenderAlarmFullRefreshFetcher(windowShiftedId).fetchCompleteAuthoritativeSnapshot(senderId) is AppResult.Failure)
+    }
+
+    @Test
+    fun senderFetcher_enforcesStrictResponseValidationRules() = runTest {
+        val senderId = "11111111-1111-4111-8111-111111111111"
+        val id1 = "aaaaaaaa-aaaa-4aaa-8aaa-000000000002"
+        val id2 = "aaaaaaaa-aaaa-4aaa-8aaa-000000000001"
+        val row1 = senderPageItem(id1, createdAt = "2026-12-27T02:00:00Z", lastChangeXid = "501")
+        val row2 = senderPageItem(id2, createdAt = "2026-12-27T01:00:00Z", lastChangeXid = "502")
+
+        val badBasePages = listOf(
+            "unknown status" to ListSenderAlarmsPageResponseDto("base", listOf(row1.copy(status = "unknown_status")), false, baseXmin = "500", p1EndXmax = "510"),
+            "blank timezone" to ListSenderAlarmsPageResponseDto("base", listOf(row1.copy(timezoneId = "  ")), false, baseXmin = "500", p1EndXmax = "510"),
+            "blank confirmation" to ListSenderAlarmsPageResponseDto("base", listOf(row1.copy(confirmationMethod = "")), false, baseXmin = "500", p1EndXmax = "510"),
+            "exceeds page size" to ListSenderAlarmsPageResponseDto("base", listOf(row1, row2), false, baseXmin = "500", p1EndXmax = "510"),
+            "xid in base cursor" to ListSenderAlarmsPageResponseDto("base", listOf(row1), true, SenderAlarmPageCursorDto(createdAt = row1.createdAt, xid = "501", id = id1), baseXmin = "500"),
+            "p1_end_xmax on non-final" to ListSenderAlarmsPageResponseDto("base", listOf(row1), true, SenderAlarmPageCursorDto(createdAt = row1.createdAt, id = id1), baseXmin = "500", p1EndXmax = "510"),
+            "window bounds in base" to ListSenderAlarmsPageResponseDto("base", listOf(row1), false, baseXmin = "500", p1EndXmax = "510", windowLowXid = "500"),
+            "bad current_snapshot_xmin" to ListSenderAlarmsPageResponseDto("base", listOf(row1), false, baseXmin = "500", p1EndXmax = "510", currentSnapshotXmin = "bad"),
+            "empty non-final base page" to ListSenderAlarmsPageResponseDto("base", emptyList(), true, SenderAlarmPageCursorDto(createdAt = row1.createdAt, id = id1), baseXmin = "500"),
+        )
+        for ((label, badPage) in badBasePages) {
+            val api = ScriptedSenderPageApi { _, _ -> AppResult.Success(badPage) }
+            assertTrue(
+                "Expected failure for base case: $label",
+                SenderAlarmFullRefreshFetcher(api).fetchCompleteAuthoritativeSnapshot(senderId, pageSize = 1) is AppResult.Failure,
+            )
+        }
+
+        // base_xmin present on base page 2
+        val baseXminPage2 = ScriptedSenderPageApi { idx, _ ->
+            when (idx) {
+                0 -> AppResult.Success(ListSenderAlarmsPageResponseDto("base", listOf(row1), true, SenderAlarmPageCursorDto(createdAt = row1.createdAt, id = id1), baseXmin = "500"))
+                else -> AppResult.Success(ListSenderAlarmsPageResponseDto("base", listOf(row2), false, baseXmin = "500", p1EndXmax = "510"))
+            }
+        }
+        assertTrue(SenderAlarmFullRefreshFetcher(baseXminPage2).fetchCompleteAuthoritativeSnapshot(senderId, pageSize = 1) is AppResult.Failure)
+
+        val badWindowPages = listOf(
+            "base_xmin in window" to ListSenderAlarmsPageResponseDto("window", listOf(row1), false, baseXmin = "500", windowLowXid = "500", windowUpperXid = "510"),
+            "p1_end_xmax in window" to ListSenderAlarmsPageResponseDto("window", listOf(row1), false, p1EndXmax = "510", windowLowXid = "500", windowUpperXid = "510"),
+            "created_at in window cursor" to ListSenderAlarmsPageResponseDto("window", listOf(row1), true, SenderAlarmPageCursorDto(createdAt = row1.createdAt, xid = "501", id = id1), windowLowXid = "500", windowUpperXid = "510"),
+            "empty non-final window page" to ListSenderAlarmsPageResponseDto("window", emptyList(), true, SenderAlarmPageCursorDto(xid = "501", id = id1), windowLowXid = "500", windowUpperXid = "510"),
+            "exceeds page size" to ListSenderAlarmsPageResponseDto("window", listOf(row1, row2), false, windowLowXid = "500", windowUpperXid = "510"),
+        )
+        for ((label, badWindow) in badWindowPages) {
+            val api = ScriptedSenderPageApi { idx, _ ->
+                when (idx) {
+                    0 -> AppResult.Success(ListSenderAlarmsPageResponseDto("base", listOf(row1), false, baseXmin = "500", p1EndXmax = "510"))
+                    else -> AppResult.Success(badWindow)
+                }
+            }
+            assertTrue(
+                "Expected failure for window case: $label",
+                SenderAlarmFullRefreshFetcher(api).fetchCompleteAuthoritativeSnapshot(senderId, pageSize = 1) is AppResult.Failure,
+            )
+        }
+
+        // ULong.MAX_VALUE boundary accepted cleanly
+        val maxU64 = "18446744073709551615"
+        val maxBoundaryApi = ScriptedSenderPageApi { idx, _ ->
+            when (idx) {
+                0 -> AppResult.Success(ListSenderAlarmsPageResponseDto("base", emptyList(), false, baseXmin = maxU64, p1EndXmax = maxU64))
+                else -> AppResult.Success(ListSenderAlarmsPageResponseDto("window", emptyList(), false, windowLowXid = maxU64, windowUpperXid = maxU64))
+            }
+        }
+        val maxRes = SenderAlarmFullRefreshFetcher(maxBoundaryApi).fetchCompleteAuthoritativeSnapshot(senderId)
+        assertTrue(maxRes is AppResult.Success)
+        assertEquals(maxU64, (maxRes as AppResult.Success).data.windowUpperXid)
+
+        // RemoteAlarmApiImpl negative decode checks via FakeEdgeFunctionTransport
+        val negativePayloads = listOf(
+            "{not-json",
+            """{"mode":"base","alarms":[{"alarm_id":"$id1","role":"received","requested_by_user_id":"$senderId","recipient_user_id":"22222222-2222-4222-8222-222222222222","scheduled_at":"2026-12-28T07:00:00Z","timezone_id":"UTC","confirmation_method":"maths","status":"scheduled","state_version":1,"follow_up_enabled":false,"created_at":"2026-12-27T01:00:00Z","updated_at":"2026-12-27T01:00:00Z","last_change_xid":"500"}],"has_more":false}""",
+            """{"mode":"window","alarms":[],"has_more":false,"window_low_xid":"200","window_upper_xid":"100"}""",
+        )
+        for (idx in negativePayloads.indices) {
+            val payload = negativePayloads[idx]
+            val api = RemoteAlarmApiImpl(
+                FakeEdgeFunctionTransport { AppResult.Success(EdgeFunctionHttpResponse(200, payload)) },
+                edgeJson,
+            )
+            val req = if (idx == 2) {
+                ListSenderAlarmsPageRequestDto(mode = ListSenderAlarmsPageModeWire.WINDOW, windowLowXid = "100")
+            } else {
+                ListSenderAlarmsPageRequestDto(mode = ListSenderAlarmsPageModeWire.BASE)
+            }
+            assertTrue("Expected decode failure for payload #$idx", api.listSenderAlarmsPage(req) is AppResult.Failure)
+        }
     }
 }
