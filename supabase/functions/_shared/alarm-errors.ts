@@ -70,6 +70,12 @@ const ALARM_RPC_ERROR_MAP: Readonly<Record<string, ErrorMappingSpec>> = {
     publicCode: "DEVICE_REVOKED_OR_INVALID",
     publicMessage: "This device is not authorized for this action.",
   },
+  DEVICE_SESSION_BINDING_REQUIRED: {
+    category: "permission",
+    status: 403,
+    publicCode: "DEVICE_SESSION_BINDING_REQUIRED",
+    publicMessage: "This device session must be re-registered before continuing.",
+  },
   DEVICE_NOT_AUTHORIZED_FOR_ALARM: {
     category: "permission",
     status: 403,
