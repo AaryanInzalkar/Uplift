@@ -58,8 +58,12 @@ let preDelivId = null;
 let preDedupKey = null;
 
 async function cleanup() {
-  await runSql(`
+  const res = await runSql(`
+    BEGIN;
+    ALTER TABLE public.alarms DISABLE TRIGGER alarms_forbid_delete;
     DELETE FROM public.alarms WHERE recipient_user_id = '${U_R}' OR requested_by_user_id = '${U_S}';
+    ALTER TABLE public.alarms ENABLE TRIGGER alarms_forbid_delete;
+    COMMIT;
     DELETE FROM public.alarm_permissions WHERE recipient_user_id = '${U_R}' OR sender_user_id = '${U_S}';
     DELETE FROM public.circles WHERE owner_user_id IN ('${U_R}', '${U_S}');
     DELETE FROM public.idempotency_keys WHERE user_id IN ('${U_R}', '${U_S}');
@@ -67,6 +71,7 @@ async function cleanup() {
     DELETE FROM public.devices WHERE user_id = '${U_R}';
     DELETE FROM auth.users WHERE id IN ('${U_R}', '${U_S}');
   `);
+  assert(res.code === 0, `cleanup failed: ${res.stderr}`);
 }
 
 async function setup() {

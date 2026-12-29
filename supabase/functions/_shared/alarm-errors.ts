@@ -76,6 +76,18 @@ const ALARM_RPC_ERROR_MAP: Readonly<Record<string, ErrorMappingSpec>> = {
     publicCode: "DEVICE_NOT_AUTHORIZED_FOR_ALARM",
     publicMessage: "This device is not authorized for this alarm.",
   },
+  FRESH_AUTH_REQUIRED: {
+    category: "permission",
+    status: 403,
+    publicCode: "FRESH_AUTH_REQUIRED",
+    publicMessage: "Please sign in again to complete this action.",
+  },
+  RE_ENROLLMENT_AUTH_INVALID: {
+    category: "permission",
+    status: 403,
+    publicCode: "RE_ENROLLMENT_AUTH_INVALID",
+    publicMessage: "This device re-enrollment authorization is invalid or expired.",
+  },
 
   // 404 — Non-enumerating resource lookup
   ALARM_NOT_FOUND: {
@@ -151,6 +163,12 @@ const ALARM_RPC_ERROR_MAP: Readonly<Record<string, ErrorMappingSpec>> = {
     status: 409,
     publicCode: "QUIET_WINDOW_LIMIT_REACHED",
     publicMessage: "You have reached the maximum number of quiet windows.",
+  },
+  FCM_TOKEN_IN_USE: {
+    category: "conflict",
+    status: 409,
+    publicCode: "FCM_TOKEN_IN_USE",
+    publicMessage: "This push registration token is already associated with another device.",
   },
 
   // 400 — Request validation
@@ -312,11 +330,16 @@ const INTERNAL_SQL_CODES: ReadonlySet<string> = new Set([
   "INVALID_LEASE_SECONDS",
   "INVALID_MAX_ATTEMPTS",
   "INVALID_FINALIZE_ARGUMENTS",
+  "ALARM_IMMUTABLE_COLUMN_MODIFIED",
+  "ALARM_PHYSICAL_DELETE_FORBIDDEN",
 ]);
 
 const SENSITIVE_KEY_NAMES: ReadonlySet<string> = new Set([
   "fcm_token",
   "target_fcm_token",
+  "target_fcm_token_hash",
+  "re_enrollment_token",
+  "auth_token_hash",
   "private_key",
   "access_token",
   "client_email",

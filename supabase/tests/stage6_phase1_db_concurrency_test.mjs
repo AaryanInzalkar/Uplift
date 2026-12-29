@@ -50,7 +50,11 @@ let circleId = null;
 
 async function cleanup() {
   const sql = `
+    BEGIN;
+    ALTER TABLE public.alarms DISABLE TRIGGER alarms_forbid_delete;
     DELETE FROM public.alarms WHERE recipient_user_id = '${U_R}' OR requested_by_user_id IN ('${U_S1}', '${U_S2}');
+    ALTER TABLE public.alarms ENABLE TRIGGER alarms_forbid_delete;
+    COMMIT;
     DELETE FROM public.alarm_permissions WHERE recipient_user_id = '${U_R}' OR sender_user_id IN ('${U_S1}', '${U_S2}');
     DELETE FROM public.user_blocks WHERE blocker_user_id IN ('${U_R}', '${U_S1}', '${U_S2}') OR blocked_user_id IN ('${U_R}', '${U_S1}', '${U_S2}');
     DELETE FROM public.circles WHERE owner_user_id IN ('${U_R}', '${U_S1}', '${U_S2}');
@@ -59,7 +63,8 @@ async function cleanup() {
     DELETE FROM public.devices WHERE user_id = '${U_R}';
     DELETE FROM auth.users WHERE id IN ('${U_R}', '${U_S1}', '${U_S2}');
   `;
-  await runSql(sql);
+  const res = await runSql(sql);
+  assert(res.code === 0, `cleanup failed: ${res.stderr}`);
 }
 
 async function setup() {
@@ -93,7 +98,11 @@ async function setup() {
 
 async function resetAlarmsAndPerms() {
   const res = await runSql(`
+    BEGIN;
+    ALTER TABLE public.alarms DISABLE TRIGGER alarms_forbid_delete;
     DELETE FROM public.alarms WHERE recipient_user_id = '${U_R}';
+    ALTER TABLE public.alarms ENABLE TRIGGER alarms_forbid_delete;
+    COMMIT;
     DELETE FROM public.user_blocks WHERE blocker_user_id IN ('${U_R}', '${U_S1}', '${U_S2}') OR blocked_user_id IN ('${U_R}', '${U_S1}', '${U_S2}');
     INSERT INTO public.circle_members (circle_id, user_id, role) VALUES ('${circleId}', '${U_R}', 'member') ON CONFLICT DO NOTHING;
     INSERT INTO public.circle_members (circle_id, user_id, role) VALUES ('${circleId}', '${U_S2}', 'member') ON CONFLICT DO NOTHING;
