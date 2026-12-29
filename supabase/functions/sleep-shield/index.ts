@@ -9,7 +9,11 @@ import {
 } from "../_shared/fcm.ts";
 import { enforceRateLimit } from "../_shared/rate-limit.ts";
 import { isValidUuid } from "../_shared/storage-url.ts";
-import { createServiceClient, requireAuthenticatedUser } from "../_shared/supabase.ts";
+import {
+  assertSessionNotRevoked,
+  createServiceClient,
+  requireVerifiedSession,
+} from "../_shared/supabase.ts";
 
 const MAX_BODY_BYTES = 16_384;
 const MAX_QUIET_WINDOWS = 5;
@@ -154,9 +158,10 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
-    const auth = await requireAuthenticatedUser(req);
+    const auth = await requireVerifiedSession(req);
     if (!auth.user) return auth.errorResponse;
     const actorUserId = auth.user.id;
+    const callerSessionId = auth.sessionId;
 
     const parsed = await parseJsonBody(req);
     if (!parsed.ok) return parsed.response;
@@ -176,6 +181,14 @@ Deno.serve(async (req: Request) => {
       isRead ? 60 : 30,
     );
     if (rateLimited) return rateLimited;
+
+    // F3: Reject permanently revoked sessions across all non-management actions.
+    // (`set_primary_device` and `revoke_device` enforce `assert_device_management_session_tx`
+    // atomically inside SQL, preserving `FRESH_AUTH_REQUIRED` vs `DEVICE_REVOKED_OR_INVALID`.)
+    if (action !== "set_primary_device" && action !== "revoke_device") {
+      const revokedErr = await assertSessionNotRevoked(serviceClient, actorUserId, callerSessionId);
+      if (revokedErr) return revokedErr;
+    }
 
     // ------------------------------------------------------------------
     // 1. GET (self Sleep Shield settings, quiet windows, active devices)
@@ -440,8 +453,9 @@ Deno.serve(async (req: Request) => {
         return errorResponse(400, "INVALID_REQUEST", "device_id must be a valid UUID.");
       }
 
-      const { data, error } = await serviceClient.rpc("set_primary_device_and_start_migration_tx", {
+      const { data, error } = await serviceClient.rpc("set_primary_device_and_start_migration_v2_tx", {
         p_user_id: actorUserId,
+        p_caller_session_id: callerSessionId,
         p_new_primary_device_id: deviceId,
       });
 
@@ -517,8 +531,9 @@ Deno.serve(async (req: Request) => {
         return errorResponse(400, "INVALID_REQUEST", "device_id must be a valid UUID.");
       }
 
-      const { data, error } = await serviceClient.rpc("revoke_device_and_force_migrate_tx", {
+      const { data, error } = await serviceClient.rpc("revoke_device_and_force_migrate_v2_tx", {
         p_user_id: actorUserId,
+        p_caller_session_id: callerSessionId,
         p_revoked_device_id: deviceId,
       });
 

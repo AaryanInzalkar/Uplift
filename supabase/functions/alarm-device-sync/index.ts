@@ -11,7 +11,7 @@ import {
 } from "../_shared/fcm.ts";
 import { enforceRateLimit } from "../_shared/rate-limit.ts";
 import { isValidUuid } from "../_shared/storage-url.ts";
-import { createServiceClient, requireAuthenticatedUser } from "../_shared/supabase.ts";
+import { createServiceClient, requireVerifiedSession } from "../_shared/supabase.ts";
 
 /**
  * Uplift Stage 6 — Subphase 2.C: `alarm-device-sync` Edge Function
@@ -403,10 +403,11 @@ export async function handleAlarmDeviceSyncRequest(req: Request): Promise<Respon
   }
 
   try {
-    const auth = await requireAuthenticatedUser(req);
+    const auth = await requireVerifiedSession(req);
     if (!auth.user) return auth.errorResponse;
-    // Derive device-sync identity strictly from the verified Supabase JWT.
+    // Derive device-sync identity strictly from the verified ES256 JWT + live GoTrue session.
     const actorUserId = auth.user.id;
+    const callerSessionId = auth.sessionId;
 
     const parsed = await parseJsonBody(req);
     if (!parsed.ok) return parsed.response;
@@ -458,8 +459,9 @@ export async function handleAlarmDeviceSyncRequest(req: Request): Promise<Respon
         }
       }
 
-      const { data, error } = await serviceClient.rpc("reconcile_device_alarms_tx", {
+      const { data, error } = await serviceClient.rpc("reconcile_device_alarms_v2_tx", {
         p_recipient_id: actorUserId,
+        p_session_id: callerSessionId,
         p_device_id: deviceId.trim().toLowerCase(),
         p_known_alarm_ids: knownIds,
       });
@@ -539,9 +541,10 @@ export async function handleAlarmDeviceSyncRequest(req: Request): Promise<Respon
       }
 
       const normalizedAlarmId = alarmId.trim().toLowerCase();
-      const { data, error } = await serviceClient.rpc("confirm_alarm_scheduled_tx", {
+      const { data, error } = await serviceClient.rpc("confirm_alarm_scheduled_v2_tx", {
         p_alarm_id: normalizedAlarmId,
         p_recipient_id: actorUserId,
+        p_session_id: callerSessionId,
         p_device_id: deviceId.trim().toLowerCase(),
         p_precision: precision,
       });
@@ -591,9 +594,10 @@ export async function handleAlarmDeviceSyncRequest(req: Request): Promise<Respon
       }
 
       const normalizedAlarmId = alarmId.trim().toLowerCase();
-      const { data, error } = await serviceClient.rpc("report_alarm_scheduling_failed_tx", {
+      const { data, error } = await serviceClient.rpc("report_alarm_scheduling_failed_v2_tx", {
         p_alarm_id: normalizedAlarmId,
         p_recipient_id: actorUserId,
+        p_session_id: callerSessionId,
         p_device_id: deviceId.trim().toLowerCase(),
         p_failure_reason: failureReason,
       });
@@ -626,9 +630,10 @@ export async function handleAlarmDeviceSyncRequest(req: Request): Promise<Respon
       }
 
       const normalizedAlarmId = alarmId.trim().toLowerCase();
-      const { data, error } = await serviceClient.rpc("confirm_alarm_cancelled_tx", {
+      const { data, error } = await serviceClient.rpc("confirm_alarm_cancelled_v2_tx", {
         p_alarm_id: normalizedAlarmId,
         p_recipient_id: actorUserId,
+        p_session_id: callerSessionId,
         p_device_id: deviceId.trim().toLowerCase(),
       });
 
@@ -701,9 +706,10 @@ export async function handleAlarmDeviceSyncRequest(req: Request): Promise<Respon
       }
 
       const normalizedAlarmId = alarmId.trim().toLowerCase();
-      const { data, error } = await serviceClient.rpc("record_alarm_lifecycle_event_tx", {
+      const { data, error } = await serviceClient.rpc("record_alarm_lifecycle_event_v2_tx", {
         p_alarm_id: normalizedAlarmId,
         p_recipient_id: actorUserId,
+        p_session_id: callerSessionId,
         p_device_id: deviceId.trim().toLowerCase(),
         p_event_type: eventType,
         p_triggered_at: triggeredAt,
@@ -748,9 +754,10 @@ export async function handleAlarmDeviceSyncRequest(req: Request): Promise<Respon
       }
 
       const normalizedAlarmId = alarmId.trim().toLowerCase();
-      const { data, error } = await serviceClient.rpc("record_alarm_missed_tx", {
+      const { data, error } = await serviceClient.rpc("record_alarm_missed_v2_tx", {
         p_alarm_id: normalizedAlarmId,
         p_recipient_id: actorUserId,
+        p_session_id: callerSessionId,
         p_device_id: deviceId.trim().toLowerCase(),
         p_reported_at: reportedAt,
       });
@@ -781,8 +788,9 @@ export async function handleAlarmDeviceSyncRequest(req: Request): Promise<Respon
         return errorResponse(400, "INVALID_REQUEST", "device_id must be a valid UUID.");
       }
 
-      const { data, error } = await serviceClient.rpc("set_primary_device_and_start_migration_tx", {
+      const { data, error } = await serviceClient.rpc("set_primary_device_and_start_migration_v2_tx", {
         p_user_id: actorUserId,
+        p_caller_session_id: callerSessionId,
         p_new_primary_device_id: deviceId.trim().toLowerCase(),
       });
 
@@ -821,9 +829,10 @@ export async function handleAlarmDeviceSyncRequest(req: Request): Promise<Respon
       }
 
       const normalizedAlarmId = alarmId.trim().toLowerCase();
-      const { data, error } = await serviceClient.rpc("confirm_migration_release_tx", {
+      const { data, error } = await serviceClient.rpc("confirm_migration_release_v2_tx", {
         p_alarm_id: normalizedAlarmId,
         p_recipient_id: actorUserId,
+        p_session_id: callerSessionId,
         p_old_device_id: deviceId.trim().toLowerCase(),
       });
 
@@ -875,8 +884,9 @@ export async function handleAlarmDeviceSyncRequest(req: Request): Promise<Respon
         return errorResponse(400, "INVALID_REQUEST", "device_id must be a valid UUID.");
       }
 
-      const { data, error } = await serviceClient.rpc("revoke_device_and_force_migrate_tx", {
+      const { data, error } = await serviceClient.rpc("revoke_device_and_force_migrate_v2_tx", {
         p_user_id: actorUserId,
+        p_caller_session_id: callerSessionId,
         p_revoked_device_id: deviceId.trim().toLowerCase(),
       });
 

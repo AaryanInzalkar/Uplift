@@ -11,7 +11,11 @@ import {
 } from "../_shared/fcm.ts";
 import { enforceRateLimit } from "../_shared/rate-limit.ts";
 import { isValidUuid } from "../_shared/storage-url.ts";
-import { createServiceClient, requireAuthenticatedUser } from "../_shared/supabase.ts";
+import {
+  assertSessionNotRevoked,
+  createServiceClient,
+  requireVerifiedSession,
+} from "../_shared/supabase.ts";
 
 /**
  * Uplift Stage 6 — Subphase 2.C: `remote-alarms` Edge Function
@@ -459,9 +463,10 @@ export async function handleRemoteAlarmsRequest(req: Request): Promise<Response>
   }
 
   try {
-    const auth = await requireAuthenticatedUser(req);
+    const auth = await requireVerifiedSession(req);
     if (!auth.user) return auth.errorResponse;
     const actorUserId = auth.user.id;
+    const callerSessionId = auth.sessionId;
 
     const parsed = await parseJsonBody(req);
     if (!parsed.ok) return parsed.response;
@@ -482,6 +487,13 @@ export async function handleRemoteAlarmsRequest(req: Request): Promise<Response>
     const rateMax = action === "create" ? 20 : action === "cancel" || action === "retry_failed" ? 30 : 60;
     const rateLimited = await enforceRateLimit(serviceClient, rateKey, 60, rateMax);
     if (rateLimited) return rateLimited;
+
+    // F3: Reject permanently revoked sessions across all user-level actions.
+    // (`retry_failed` enforces full device-session binding atomically inside SQL.)
+    if (action !== "retry_failed") {
+      const revokedErr = await assertSessionNotRevoked(serviceClient, actorUserId, callerSessionId);
+      if (revokedErr) return revokedErr;
+    }
 
     // ------------------------------------------------------------------
     // 1. CREATE REMOTE ALARM (one-shot only; pending_device until device confirms)
@@ -671,9 +683,10 @@ export async function handleRemoteAlarmsRequest(req: Request): Promise<Response>
         return errorResponse(400, "INVALID_REQUEST", "Valid alarm_id and device_id UUIDs are required.");
       }
 
-      const { data, error } = await serviceClient.rpc("retry_failed_alarm_schedule_tx", {
+      const { data, error } = await serviceClient.rpc("retry_failed_alarm_schedule_v2_tx", {
         p_alarm_id: alarmId.trim().toLowerCase(),
         p_recipient_id: actorUserId,
+        p_session_id: callerSessionId,
         p_device_id: deviceId.trim().toLowerCase(),
       });
 

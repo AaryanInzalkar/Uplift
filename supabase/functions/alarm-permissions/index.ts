@@ -8,7 +8,11 @@ import {
 } from "../_shared/fcm.ts";
 import { enforceRateLimit } from "../_shared/rate-limit.ts";
 import { isValidUuid } from "../_shared/storage-url.ts";
-import { createServiceClient, requireAuthenticatedUser } from "../_shared/supabase.ts";
+import {
+  assertSessionNotRevoked,
+  createServiceClient,
+  requireVerifiedSession,
+} from "../_shared/supabase.ts";
 
 const MAX_BODY_BYTES = 16_384;
 const textEncoder = new TextEncoder();
@@ -149,9 +153,10 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
-    const auth = await requireAuthenticatedUser(req);
+    const auth = await requireVerifiedSession(req);
     if (!auth.user) return auth.errorResponse;
     const actorUserId = auth.user.id;
+    const callerSessionId = auth.sessionId;
 
     const parsed = await parseJsonBody(req);
     if (!parsed.ok) return parsed.response;
@@ -172,6 +177,10 @@ Deno.serve(async (req: Request) => {
     const rateMax = action === "grant_or_update" || action === "revoke" ? 30 : 60;
     const rateLimited = await enforceRateLimit(serviceClient, rateKey, 60, rateMax);
     if (rateLimited) return rateLimited;
+
+    // F3 / D1: Reject permanently revoked sessions across all alarm-permissions actions.
+    const revokedErr = await assertSessionNotRevoked(serviceClient, actorUserId, callerSessionId);
+    if (revokedErr) return revokedErr;
 
     // ------------------------------------------------------------------
     // 1. LIST TRUSTED CONTACTS (recipient's own alarm_permissions + safe profile identity)
