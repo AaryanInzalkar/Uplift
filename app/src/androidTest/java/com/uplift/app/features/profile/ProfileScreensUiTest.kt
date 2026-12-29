@@ -100,6 +100,17 @@ class ProfileScreensUiTest {
                     AppResult.Success(StoredDeviceIdentity("d1", "u1", true))
                 override suspend fun onFcmTokenRotated(newToken: String) =
                     AppResult.Success(StoredDeviceIdentity("d1", "u1", true))
+                override suspend fun requestDeviceReEnrollmentAuth(
+                    revokedDeviceId: String,
+                    overrideFcmToken: String?,
+                ) = AppResult.Success(
+                    com.uplift.app.domain.repository.DeviceReEnrollmentAuth("d1", "a".repeat(64), "2026-12-27T00:05:00Z"),
+                )
+                override suspend fun reEnrollRevokedDevice(
+                    revokedDeviceId: String,
+                    reEnrollmentToken: String,
+                    overrideFcmToken: String?,
+                ) = AppResult.Success(StoredDeviceIdentity("d1", "u1", true))
                 override suspend fun handleDeviceRevokedOrInvalid(ownerUserId: String, rejectedDeviceId: String) = Unit
                 override fun currentDeviceIdentityForUser(ownerUserId: String): StoredDeviceIdentity? = null
                 override suspend fun revokeCurrentDeviceBestEffort() = Unit

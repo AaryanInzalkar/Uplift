@@ -103,3 +103,46 @@ data class RevokeDeviceResponseDto(
     @SerialName("revoked_count")
     val revokedCount: Int = 0,
 )
+
+@Serializable
+data class RequestReEnrollmentAuthRequestDto(
+    val action: String = "request_re_enrollment_auth",
+    @SerialName("device_id")
+    val deviceId: String,
+    @SerialName("target_fcm_token")
+    val targetFcmToken: String,
+)
+
+@Serializable
+data class RequestReEnrollmentAuthResponseDto(
+    @SerialName("device_id")
+    val deviceId: String,
+    @SerialName("re_enrollment_token")
+    val reEnrollmentToken: String,
+    @SerialName("expires_at")
+    val expiresAt: String,
+)
+
+@Serializable
+data class ReEnrollDeviceRequestDto(
+    val action: String = "re_enroll",
+    @SerialName("device_id")
+    val deviceId: String,
+    @SerialName("re_enrollment_token")
+    val reEnrollmentToken: String,
+    val platform: String = "android",
+    @SerialName("fcm_token")
+    val fcmToken: String,
+    @SerialName("device_name")
+    val deviceName: String? = null,
+    @SerialName("app_version")
+    val appVersion: String? = null,
+    @SerialName("os_version")
+    val osVersion: String? = null,
+    @SerialName("is_primary_alarm_device")
+    val isPrimaryAlarmDevice: Boolean? = null,
+    @SerialName("notifications_enabled")
+    val notificationsEnabled: Boolean = true,
+    @SerialName("exact_alarm_available")
+    val exactAlarmAvailable: Boolean = false,
+)

@@ -61,6 +61,9 @@ object ApiErrorMapper {
             "CIRCLE_RELATIONSHIP_REQUIRED" -> AppError.CircleRelationshipRequired
             "DEVICE_REVOKED_OR_INVALID" -> AppError.DeviceRevokedOrInvalid
             "DEVICE_NOT_AUTHORIZED_FOR_ALARM" -> AppError.DeviceNotAuthorizedForAlarm
+            "FRESH_AUTH_REQUIRED" -> AppError.FreshAuthRequired
+            "RE_ENROLLMENT_AUTH_INVALID" -> AppError.ReEnrollmentAuthInvalid
+            "FCM_TOKEN_IN_USE" -> AppError.FcmTokenInUse
             "ALARM_NOT_FOUND" -> AppError.AlarmNotFound
             "QUIET_WINDOW_NOT_FOUND" -> AppError.QuietWindowNotFound
             "SLEEP_SHIELD_CONFLICT" -> AppError.SleepShieldConflict

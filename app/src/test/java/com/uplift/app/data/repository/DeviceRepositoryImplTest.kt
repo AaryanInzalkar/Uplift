@@ -672,4 +672,98 @@ class DeviceRepositoryImplTest {
         assertEquals(AppResult.Failure(AppError.Unauthorized), inFlight.await())
         assertNull(h.store.getIdentity())
     }
+
+    @Test
+    fun requestReEnrollmentAuth_succeedsAndValidatesInputs() = runTest {
+        val grant = "a".repeat(64)
+        val h = TestHarness(
+            scope = this,
+            currentUser = userA,
+            handler = { fn, body ->
+                assertEquals("register-device", fn)
+                assertTrue(body.contains("\"request_re_enrollment_auth\""))
+                assertTrue(body.contains(device1))
+                assertTrue(body.contains("\"target_fcm_token\":\"new-token-123\""))
+                AppResult.Success(
+                    EdgeFunctionHttpResponse(
+                        200,
+                        """{"device_id":"$device1","re_enrollment_token":"$grant","expires_at":"$ts"}""",
+                    ),
+                )
+            },
+        )
+
+        val bad = h.repo.requestDeviceReEnrollmentAuth("not-a-uuid", "new-token-123")
+        assertTrue(bad is AppResult.Failure && bad.error is AppError.Validation)
+
+        val ok = h.repo.requestDeviceReEnrollmentAuth(device1, "new-token-123")
+        assertTrue(ok is AppResult.Success)
+        val data = (ok as AppResult.Success).data
+        assertEquals(device1, data.deviceId)
+        assertEquals(grant, data.reEnrollmentToken)
+        assertEquals(ts, data.expiresAt)
+        assertEquals(1, h.transport.calls.size)
+    }
+
+    @Test
+    fun reEnrollRevokedDevice_persistsIdentityWithoutTokenAndHandlesErrors() = runTest {
+        val grant = "b".repeat(64)
+        val h = TestHarness(
+            scope = this,
+            currentUser = userA,
+            handler = { _, body ->
+                assertTrue(body.contains("\"re_enroll\""))
+                assertTrue(body.contains("\"re_enrollment_token\":\"$grant\""))
+                assertTrue(body.contains("\"fcm_token\":\"rotated-fcm-xyz\""))
+                AppResult.Success(
+                    EdgeFunctionHttpResponse(
+                        200,
+                        """{"device_id":"$device1","is_primary_alarm_device":true,"updated_at":"$ts"}""",
+                    ),
+                )
+            },
+        )
+
+        val badGrant = h.repo.reEnrollRevokedDevice(device1, "short-grant", "rotated-fcm-xyz")
+        assertEquals(AppResult.Failure(AppError.ReEnrollmentAuthInvalid), badGrant)
+        assertEquals(0, h.transport.calls.size)
+
+        val ok = h.repo.reEnrollRevokedDevice(device1, grant, "rotated-fcm-xyz")
+        assertTrue(ok is AppResult.Success)
+        val stored = h.store.getForUser(userA)
+        assertNotNull(stored)
+        assertEquals(device1, stored?.deviceId)
+        assertEquals(true, stored?.isPrimaryAlarmDevice)
+        // Ensure raw FCM token and grant token are NEVER persisted in DeviceIdentityStore.
+        val rawPrefs = h.prefs.values.values.joinToString("|")
+        assertFalse(rawPrefs.contains("rotated-fcm-xyz"))
+        assertFalse(rawPrefs.contains(grant))
+    }
+
+    @Test
+    fun reEnrollRevokedDevice_midFlightCleanup_discardsStaleResponse() = runTest {
+        val grant = "c".repeat(64)
+        val gate = CompletableDeferred<Unit>()
+        val h = TestHarness(
+            scope = this,
+            currentUser = userA,
+            handler = { _, _ ->
+                gate.await()
+                AppResult.Success(
+                    EdgeFunctionHttpResponse(
+                        200,
+                        """{"device_id":"$device1","is_primary_alarm_device":true,"updated_at":"$ts"}""",
+                    ),
+                )
+            },
+        )
+
+        val inFlight = async { h.repo.reEnrollRevokedDevice(device1, grant, "tok-clean") }
+        runCurrent()
+        h.barrierStore.isCleanupInProgress = true
+        gate.complete(Unit)
+
+        assertEquals(AppResult.Failure(AppError.Unauthorized), inFlight.await())
+        assertNull(h.store.getIdentity())
+    }
 }

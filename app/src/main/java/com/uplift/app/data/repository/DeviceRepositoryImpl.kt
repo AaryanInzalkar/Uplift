@@ -7,11 +7,14 @@ import com.uplift.app.core.security.AccountTransitionBarrier
 import com.uplift.app.core.security.DeviceIdentityStore
 import com.uplift.app.core.security.StoredDeviceIdentity
 import com.uplift.app.data.remote.api.DeviceRegistrationApi
+import com.uplift.app.data.remote.dto.ReEnrollDeviceRequestDto
 import com.uplift.app.data.remote.dto.RegisterDeviceRequestDto
+import com.uplift.app.data.remote.dto.RequestReEnrollmentAuthRequestDto
 import com.uplift.app.data.remote.dto.RevokeDeviceRequestDto
 import com.uplift.app.domain.model.AppError
 import com.uplift.app.domain.model.AppResult
 import com.uplift.app.domain.repository.AuthRepository
+import com.uplift.app.domain.repository.DeviceReEnrollmentAuth
 import com.uplift.app.domain.repository.DeviceRegistrationReason
 import com.uplift.app.domain.repository.DeviceRepository
 import com.uplift.app.platform.alarm.AlarmPermissionChecker
@@ -82,6 +85,195 @@ class DeviceRepositoryImpl @Inject constructor(
                 reason = DeviceRegistrationReason.TOKEN_ROTATED,
                 overrideFcmToken = trimmed,
             )
+        }.await()
+
+    override suspend fun requestDeviceReEnrollmentAuth(
+        revokedDeviceId: String,
+        overrideFcmToken: String?,
+    ): AppResult<DeviceReEnrollmentAuth> =
+        applicationScope.async {
+            if (!clientProvider.isConfigured) {
+                return@async AppResult.Failure(AppError.NotConfigured)
+            }
+            if (accountTransitionBarrier.isCleanupPending()) {
+                return@async AppResult.Failure(AppError.Unauthorized)
+            }
+            val userId = authRepository.currentUserIdOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return@async AppResult.Failure(AppError.Unauthorized)
+            val initialLastActive = accountTransitionBarrier.lastActiveUserId()?.trim()
+            if (initialLastActive != null && initialLastActive != userId) {
+                return@async AppResult.Failure(AppError.Unauthorized)
+            }
+            val normalizedDeviceId = revokedDeviceId.trim().lowercase()
+            if (normalizedDeviceId.isEmpty()) {
+                return@async AppResult.Failure(AppError.Validation("The device ID is invalid."))
+            }
+            val expectedEpoch = sessionEpoch.get()
+            val expectedGeneration = accountTransitionBarrier.currentTransitionGeneration()
+
+            registrationMutex.withLock {
+                val preLastActive = accountTransitionBarrier.lastActiveUserId()?.trim()
+                if (accountTransitionBarrier.isCleanupPending() ||
+                    sessionEpoch.get() != expectedEpoch ||
+                    accountTransitionBarrier.currentTransitionGeneration() != expectedGeneration ||
+                    authRepository.currentUserIdOrNull()?.trim() != userId ||
+                    (preLastActive != null && preLastActive != userId)
+                ) {
+                    return@withLock AppResult.Failure(AppError.Unauthorized)
+                }
+
+                val targetToken = try {
+                    (overrideFcmToken ?: fcmTokenProvider.getToken()).trim()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    return@withLock AppResult.Failure(AppError.Unknown("Unable to retrieve push registration token."))
+                }
+                if (targetToken.isEmpty()) {
+                    return@withLock AppResult.Failure(AppError.Validation("Invalid push registration token."))
+                }
+
+                val apiResult = deviceRegistrationApi.requestReEnrollmentAuth(
+                    RequestReEnrollmentAuthRequestDto(
+                        deviceId = normalizedDeviceId,
+                        targetFcmToken = targetToken,
+                    ),
+                )
+                val dto = when (apiResult) {
+                    is AppResult.Success -> apiResult.data
+                    is AppResult.Failure -> return@withLock apiResult
+                }
+
+                // Re-check account/transition fence before returning the short-lived grant.
+                val stillClean = accountTransitionBarrier.withCleanAccountFence(
+                    expectedUserId = userId,
+                    expectedGeneration = expectedGeneration,
+                ) {
+                    sessionEpoch.get() == expectedEpoch &&
+                        authRepository.currentUserIdOrNull()?.trim() == userId
+                }
+                if (stillClean != true) {
+                    return@withLock AppResult.Failure(AppError.Unauthorized)
+                }
+                AppResult.Success(
+                    DeviceReEnrollmentAuth(
+                        deviceId = dto.deviceId,
+                        reEnrollmentToken = dto.reEnrollmentToken,
+                        expiresAt = dto.expiresAt,
+                    ),
+                )
+            }
+        }.await()
+
+    override suspend fun reEnrollRevokedDevice(
+        revokedDeviceId: String,
+        reEnrollmentToken: String,
+        overrideFcmToken: String?,
+    ): AppResult<StoredDeviceIdentity> =
+        applicationScope.async {
+            if (!clientProvider.isConfigured) {
+                return@async AppResult.Failure(AppError.NotConfigured)
+            }
+            if (accountTransitionBarrier.isCleanupPending()) {
+                return@async AppResult.Failure(AppError.Unauthorized)
+            }
+            val userId = authRepository.currentUserIdOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return@async AppResult.Failure(AppError.Unauthorized)
+            val initialLastActive = accountTransitionBarrier.lastActiveUserId()?.trim()
+            if (initialLastActive != null && initialLastActive != userId) {
+                return@async AppResult.Failure(AppError.Unauthorized)
+            }
+            val normalizedDeviceId = revokedDeviceId.trim().lowercase()
+            val normalizedGrant = reEnrollmentToken.trim().lowercase()
+            if (normalizedDeviceId.isEmpty()) {
+                return@async AppResult.Failure(AppError.Validation("The device ID is invalid."))
+            }
+            if (normalizedGrant.isEmpty()) {
+                return@async AppResult.Failure(AppError.ReEnrollmentAuthInvalid)
+            }
+            val expectedEpoch = sessionEpoch.get()
+            val expectedGeneration = accountTransitionBarrier.currentTransitionGeneration()
+
+            registrationMutex.withLock {
+                val preLastActive = accountTransitionBarrier.lastActiveUserId()?.trim()
+                if (accountTransitionBarrier.isCleanupPending() ||
+                    sessionEpoch.get() != expectedEpoch ||
+                    accountTransitionBarrier.currentTransitionGeneration() != expectedGeneration ||
+                    authRepository.currentUserIdOrNull()?.trim() != userId ||
+                    (preLastActive != null && preLastActive != userId)
+                ) {
+                    return@withLock AppResult.Failure(AppError.Unauthorized)
+                }
+
+                val env = deviceEnvironmentProvider.current()
+                val notificationsEnabled = alarmPermissionChecker.areNotificationsEnabled()
+                val exactAlarmAvailable = alarmPermissionChecker.canScheduleExactAlarms()
+                val token = try {
+                    (overrideFcmToken ?: fcmTokenProvider.getToken()).trim()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    return@withLock AppResult.Failure(AppError.Unknown("Unable to retrieve push registration token."))
+                }
+                if (token.isEmpty()) {
+                    return@withLock AppResult.Failure(AppError.Validation("Invalid push registration token."))
+                }
+
+                val apiResult = deviceRegistrationApi.reEnrollDevice(
+                    ReEnrollDeviceRequestDto(
+                        deviceId = normalizedDeviceId,
+                        reEnrollmentToken = normalizedGrant,
+                        platform = "android",
+                        fcmToken = token,
+                        deviceName = env.deviceName.ifBlank { null },
+                        appVersion = env.appVersion.ifBlank { null },
+                        osVersion = env.osVersion.ifBlank { null },
+                        isPrimaryAlarmDevice = null,
+                        notificationsEnabled = notificationsEnabled,
+                        exactAlarmAvailable = exactAlarmAvailable,
+                    ),
+                )
+                val dto = when (apiResult) {
+                    is AppResult.Success -> apiResult.data
+                    is AppResult.Failure -> return@withLock apiResult
+                }
+
+                val identity = StoredDeviceIdentity(
+                    deviceId = dto.deviceId,
+                    ownerUserId = userId,
+                    isPrimaryAlarmDevice = dto.isPrimaryAlarmDevice,
+                    lastSyncedNotificationsEnabled = notificationsEnabled,
+                    lastSyncedExactAlarmAvailable = exactAlarmAvailable,
+                    lastSyncedAppVersion = env.appVersion,
+                    lastSyncedOsVersion = env.osVersion,
+                    lastRegisteredAtEpochMs = clock.millis(),
+                )
+
+                val persisted = accountTransitionBarrier.withCleanAccountFence(
+                    expectedUserId = userId,
+                    expectedGeneration = expectedGeneration,
+                ) {
+                    if (sessionEpoch.get() != expectedEpoch ||
+                        authRepository.currentUserIdOrNull()?.trim() != userId
+                    ) {
+                        return@withCleanAccountFence null
+                    }
+                    if (deviceIdentityStore.saveIdentity(identity)) {
+                        coldStartCompletedForUser = userId
+                        true
+                    } else {
+                        false
+                    }
+                }
+
+                when (persisted) {
+                    null -> AppResult.Failure(AppError.Unauthorized)
+                    false -> AppResult.Failure(
+                        AppError.Unknown("Unable to save device registration state."),
+                    )
+                    true -> AppResult.Success(identity)
+                }
+            }
         }.await()
 
     override suspend fun handleDeviceRevokedOrInvalid(

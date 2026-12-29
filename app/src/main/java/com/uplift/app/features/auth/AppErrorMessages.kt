@@ -79,6 +79,12 @@ fun AppError.toUserMessage(): String = when (this) {
         "This device is not authorized for this action."
     AppError.DeviceNotAuthorizedForAlarm ->
         "This device is not authorized for this alarm."
+    AppError.FreshAuthRequired ->
+        "Please sign in again to complete this action."
+    AppError.ReEnrollmentAuthInvalid ->
+        "This device re-enrollment authorization is invalid or expired."
+    AppError.FcmTokenInUse ->
+        "This push registration token is already associated with another device."
     AppError.SleepShieldConflict ->
         "This alarm cannot be scheduled due to the recipient's availability settings."
     AppError.IdempotencyConflict ->

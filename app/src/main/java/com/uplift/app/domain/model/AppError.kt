@@ -44,6 +44,9 @@ sealed interface AppError {
     data object CircleRelationshipRequired : AppError
     data object DeviceRevokedOrInvalid : AppError
     data object DeviceNotAuthorizedForAlarm : AppError
+    data object FreshAuthRequired : AppError
+    data object ReEnrollmentAuthInvalid : AppError
+    data object FcmTokenInUse : AppError
     data object SleepShieldConflict : AppError
     data object IdempotencyConflict : AppError
     data object RecipientDeviceUnavailable : AppError
