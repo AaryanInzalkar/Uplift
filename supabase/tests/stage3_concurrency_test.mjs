@@ -8,24 +8,13 @@
  */
 
 import assert from "node:assert/strict";
-import { execSync } from "node:child_process";
+import { loadDisposableEnv } from "./_disposable_env.mjs";
 
-function loadLocalEnv() {
-  const raw = execSync("npx --yes supabase@3.7.0 status -o env", { encoding: "utf8" });
-  const env = {};
-  for (const line of raw.split(/\r?\n/)) {
-    const match = line.match(/^([A-Z0-9_]+)="?(.*?)"?$/);
-    if (match) env[match[1]] = match[2];
-  }
-  const url = env.API_URL ?? "http://127.0.0.1:54321";
-  const anonKey = env.ANON_KEY ?? env.PUBLISHABLE_KEY;
-  const serviceKey = env.SERVICE_ROLE_KEY ?? env.SECRET_KEY;
-  assert.ok(anonKey, "Missing local ANON_KEY/PUBLISHABLE_KEY from supabase status");
-  assert.ok(serviceKey, "Missing local SERVICE_ROLE_KEY/SECRET_KEY from supabase status");
-  return { url, anonKey, serviceKey };
-}
-
-const { url: SUPABASE_URL, anonKey: ANON_KEY, serviceKey: SERVICE_ROLE_KEY } = loadLocalEnv();
+const {
+  url: SUPABASE_URL,
+  anonKey: ANON_KEY,
+  serviceKey: SERVICE_ROLE_KEY,
+} = loadDisposableEnv();
 
 async function adminRequest(path, init = {}) {
   const res = await fetch(`${SUPABASE_URL}${path}`, {

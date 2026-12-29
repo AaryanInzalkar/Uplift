@@ -15,23 +15,13 @@ import { execSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { loadDisposableEnv } from "./_disposable_env.mjs";
 
-function loadLocalEnv() {
-  const raw = execSync("npx --yes supabase@3.7.0 status -o env", { encoding: "utf8" });
-  const env = {};
-  for (const line of raw.split(/\r?\n/)) {
-    const match = line.match(/^([A-Z0-9_]+)="?(.*?)"?$/);
-    if (match) env[match[1]] = match[2];
-  }
-  const url = env.API_URL ?? "http://127.0.0.1:54321";
-  const anonKey = env.ANON_KEY ?? env.PUBLISHABLE_KEY;
-  const serviceKey = env.SERVICE_ROLE_KEY ?? env.SECRET_KEY;
-  assert.ok(anonKey, "Missing local ANON_KEY/PUBLISHABLE_KEY");
-  assert.ok(serviceKey, "Missing local SERVICE_ROLE_KEY/SECRET_KEY");
-  return { url, anonKey, serviceKey };
-}
-
-const { url: SUPABASE_URL, anonKey: ANON_KEY, serviceKey: SERVICE_ROLE_KEY } = loadLocalEnv();
+const {
+  url: SUPABASE_URL,
+  anonKey: ANON_KEY,
+  serviceKey: SERVICE_ROLE_KEY,
+} = loadDisposableEnv();
 const runTag = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
 const REPO_ROOT = process.cwd();
 
@@ -131,16 +121,18 @@ function assertNoForbiddenSafetyFields(text, label) {
   }
 }
 
-async function registerDevice(userId, tag) {
-  return await rpcService("upsert_device_registration", {
-    p_user_id: userId,
-    p_platform: "android",
-    p_fcm_token: `s62d_tok_${tag}_${runTag}`,
-    p_device_name: `S62D ${tag}`,
-    p_is_primary_alarm_device: true,
-    p_notifications_enabled: true,
-    p_exact_alarm_available: true,
+async function registerDevice(user, tag) {
+  const res = await callFn("register-device", user.token, {
+    action: "register",
+    platform: "android",
+    fcm_token: `s62d_tok_${tag}_${runTag}`,
+    device_name: `S62D ${tag}`,
+    is_primary_alarm_device: true,
+    notifications_enabled: true,
+    exact_alarm_available: true,
   });
+  assert.equal(res.status, 200, `register-device ${tag} failed (${res.status}): ${res.text}`);
+  return { id: res.json.device_id, is_primary_alarm_device: res.json.is_primary_alarm_device };
 }
 
 async function relaxSettings(userId) {
@@ -236,29 +228,14 @@ async function cleanup() {
   for (const tmp of tempFiles) {
     try { fs.unlinkSync(tmp); } catch { /* ignore */ }
   }
+  // B1: Never disable triggers or issue raw DELETEs against immutable public.alarms.
+  // Run HTTP integration suites against a disposable `uplift-test` environment and
+  // clean only legally deletable non-immutable artifacts here.
   for (const uid of createdUserIds) {
     await adminRequest(`/rest/v1/security_audit_events?or=(actor_user_id.eq.${uid},target_user_id.eq.${uid})`, { method: "DELETE" });
   }
-  for (const aid of createdAlarmIds) {
-    await adminRequest(`/rest/v1/alarm_deliveries?alarm_id=eq.${aid}`, { method: "DELETE" });
-    await adminRequest(`/rest/v1/alarm_events?alarm_id=eq.${aid}`, { method: "DELETE" });
-    await adminRequest(`/rest/v1/alarm_followups?alarm_id=eq.${aid}`, { method: "DELETE" });
-    await adminRequest(`/rest/v1/alarms?id=eq.${aid}`, { method: "DELETE" });
-  }
-  for (const uid of createdUserIds) {
-    await adminRequest(`/rest/v1/alarms?or=(recipient_user_id.eq.${uid},requested_by_user_id.eq.${uid})`, { method: "DELETE" });
-  }
   for (const cid of createdCircleIds) {
     await adminRequest(`/rest/v1/circles?id=eq.${cid}`, { method: "DELETE" });
-  }
-  for (const uid of createdUserIds) {
-    await adminRequest(`/rest/v1/circles?owner_user_id=eq.${uid}`, { method: "DELETE" });
-  }
-  for (const uid of createdUserIds) {
-    await adminRequest(`/rest/v1/devices?user_id=eq.${uid}`, { method: "DELETE" });
-  }
-  for (const uid of createdUserIds) {
-    await adminRequest(`/auth/v1/admin/users/${uid}`, { method: "DELETE" });
   }
 }
 
@@ -294,11 +271,11 @@ async function main() {
     for (const u of [uA, uB, uC, uD, uE]) {
       await relaxSettings(u.id);
     }
-    const devA = await registerDevice(uA.id, "a");
-    const devB = await registerDevice(uB.id, "b");
-    const devC = await registerDevice(uC.id, "c");
-    const devD = await registerDevice(uD.id, "d");
-    const devE = await registerDevice(uE.id, "e");
+    const devA = await registerDevice(uA, "a");
+    const devB = await registerDevice(uB, "b");
+    const devC = await registerDevice(uC, "c");
+    const devD = await registerDevice(uD, "d");
+    const devE = await registerDevice(uE, "e");
 
     // 2. HTTP security & validation on user-safety.
     const opt = await callFn("user-safety", undefined, undefined, { method: "OPTIONS", omitContentType: true });

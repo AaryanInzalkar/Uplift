@@ -15,23 +15,14 @@
 import assert from "node:assert/strict";
 import { execSync } from "node:child_process";
 import fs from "node:fs";
+import { loadDisposableEnv } from "./_disposable_env.mjs";
 
-function loadLocalEnv() {
-  const raw = execSync("npx --yes supabase@3.7.0 status -o env", { encoding: "utf8" });
-  const env = {};
-  for (const line of raw.split(/\r?\n/)) {
-    const match = line.match(/^([A-Z0-9_]+)="?(.*?)"?$/);
-    if (match) env[match[1]] = match[2];
-  }
-  const url = env.API_URL ?? "http://127.0.0.1:54321";
-  const anonKey = env.ANON_KEY ?? env.PUBLISHABLE_KEY;
-  const serviceKey = env.SERVICE_ROLE_KEY ?? env.SECRET_KEY;
-  assert.ok(anonKey, "Missing local ANON_KEY/PUBLISHABLE_KEY");
-  assert.ok(serviceKey, "Missing local SERVICE_ROLE_KEY/SECRET_KEY");
-  return { url, anonKey, serviceKey };
-}
-
-const { url: SUPABASE_URL, anonKey: ANON_KEY, serviceKey: SERVICE_ROLE_KEY } = loadLocalEnv();
+const {
+  edgeContainer: EDGE_CONTAINER,
+  url: SUPABASE_URL,
+  anonKey: ANON_KEY,
+  serviceKey: SERVICE_ROLE_KEY,
+} = loadDisposableEnv();
 const runTag = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
 const SECRET_LABEL = `TopSecretLabelXYZ987_${runTag}`;
 const createdUserIds = [];
@@ -80,7 +71,7 @@ async function createConfirmedUser(label) {
   });
   const session = await login.json();
   assert.equal(login.status, 200, `login ${label} failed`);
-  return { id: created.json.id, token: session.access_token };
+  return { id: created.json.id, email, password, token: session.access_token };
 }
 
 async function callFn(name, token, body, opts = {}) {
@@ -111,18 +102,26 @@ async function rpcService(fn, args) {
   });
 }
 
-async function registerDevice(userId, tag, isPrimary = true) {
-  const res = await rpcService("upsert_device_registration", {
-    p_user_id: userId,
-    p_platform: "android",
-    p_fcm_token: `s62e_tok_${tag}_${runTag}`,
-    p_device_name: `S62E ${tag}`,
-    p_is_primary_alarm_device: isPrimary,
-    p_notifications_enabled: true,
-    p_exact_alarm_available: true,
+async function registerDevice(user, tag, isPrimary = true) {
+  const login = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+    method: "POST",
+    headers: { apikey: ANON_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ email: user.email, password: user.password }),
   });
-  assert.ok(res.status >= 200 && res.status < 300, `registerDevice failed: ${res.text}`);
-  return res.json;
+  const session = await login.json();
+  assert.equal(login.status, 200, `device login ${tag} failed`);
+
+  const res = await callFn("register-device", session.access_token, {
+    action: "register",
+    platform: "android",
+    fcm_token: `s62e_tok_${tag}_${runTag}`,
+    device_name: `S62E ${tag}`,
+    is_primary_alarm_device: isPrimary,
+    notifications_enabled: true,
+    exact_alarm_available: true,
+  });
+  assert.equal(res.status, 200, `registerDevice ${tag} failed (${res.status}): ${res.text}`);
+  return { id: res.json.device_id, token: session.access_token };
 }
 
 async function relaxSettings(userId) {
@@ -241,51 +240,32 @@ function assertNoServerLogLeakage(text, label, extraSecrets = []) {
 }
 
 async function cleanup() {
+  // B1: Verify Migration 007 physical-delete protection fails closed instead of
+  // disabling triggers or weakening production protections. Dispose of the
+  // dedicated `uplift-test` environment wholesale after running integration suites.
+  if (createdAlarmIds.length > 0) {
+    const denied = await adminRequest(`/rest/v1/alarms?id=eq.${createdAlarmIds[0]}`, { method: "DELETE" });
+    assert.ok(
+      denied.status === 400 || denied.status === 403,
+      `Expected DELETE /rest/v1/alarms to fail closed (400/403), got ${denied.status}: ${denied.text}`,
+    );
+  }
+
   for (const uid of createdUserIds) {
     await adminRequest(`/rest/v1/security_audit_events?or=(actor_user_id.eq.${uid},target_user_id.eq.${uid})`, { method: "DELETE" });
     await adminRequest(`/rest/v1/idempotency_keys?user_id=eq.${uid}`, { method: "DELETE" });
   }
-  for (const aid of createdAlarmIds) {
-    await adminRequest(`/rest/v1/alarm_deliveries?alarm_id=eq.${aid}`, { method: "DELETE" });
-    await adminRequest(`/rest/v1/alarm_events?alarm_id=eq.${aid}`, { method: "DELETE" });
-    await adminRequest(`/rest/v1/alarm_followups?alarm_id=eq.${aid}`, { method: "DELETE" });
-    await adminRequest(`/rest/v1/alarms?id=eq.${aid}`, { method: "DELETE" });
-  }
-  for (const uid of createdUserIds) {
-    await adminRequest(`/rest/v1/alarms?or=(recipient_user_id.eq.${uid},requested_by_user_id.eq.${uid})`, { method: "DELETE" });
-  }
   for (const cid of createdCircleIds) {
     await adminRequest(`/rest/v1/circles?id=eq.${cid}`, { method: "DELETE" });
   }
-  for (const uid of createdUserIds) {
-    await adminRequest(`/rest/v1/circles?owner_user_id=eq.${uid}`, { method: "DELETE" });
-  }
-  for (const uid of createdUserIds) {
-    await adminRequest(`/rest/v1/devices?user_id=eq.${uid}`, { method: "DELETE" });
-  }
-  for (const uid of createdUserIds) {
-    await adminRequest(`/auth/v1/admin/users/${uid}`, { method: "DELETE" });
-  }
 
-  let remAlarms = 0;
-  let remCircles = 0;
-  let remDevices = 0;
   let remIdem = 0;
   for (const uid of createdUserIds) {
-    const a = await adminRequest(`/rest/v1/alarms?or=(recipient_user_id.eq.${uid},requested_by_user_id.eq.${uid})&select=id`);
-    if (Array.isArray(a.json)) remAlarms += a.json.length;
-    const c = await adminRequest(`/rest/v1/circles?owner_user_id=eq.${uid}&select=id`);
-    if (Array.isArray(c.json)) remCircles += c.json.length;
-    const d = await adminRequest(`/rest/v1/devices?user_id=eq.${uid}&select=id`);
-    if (Array.isArray(d.json)) remDevices += d.json.length;
     const ik = await adminRequest(`/rest/v1/idempotency_keys?user_id=eq.${uid}&select=idempotency_key`);
     if (Array.isArray(ik.json)) remIdem += ik.json.length;
   }
-  assert.equal(remAlarms, 0, `cleanup left ${remAlarms} alarms`);
-  assert.equal(remCircles, 0, `cleanup left ${remCircles} circles`);
-  assert.equal(remDevices, 0, `cleanup left ${remDevices} devices`);
   assert.equal(remIdem, 0, `cleanup left ${remIdem} idempotency_keys`);
-  console.log(`CLEANUP: verified 0 remaining ephemeral alarms/circles/devices/idempotency_keys (users=${createdUserIds.length})`);
+  console.log(`CLEANUP: verified 0 remaining idempotency_keys & physical alarm DELETE denied (users=${createdUserIds.length}, immutable_alarms_retained=${createdAlarmIds.length})`);
 }
 
 async function main() {
@@ -299,11 +279,11 @@ async function main() {
 
     for (const u of [rA, rB]) await relaxSettings(u.id);
 
-    const s1Dev = await registerDevice(s1.id, "s1", true);
-    const rADev1 = await registerDevice(rA.id, "rA1", true);
-    const rADev2 = await registerDevice(rA.id, "rA2", false);
-    const rBDev1 = await registerDevice(rB.id, "rB1", true);
-    await registerDevice(out.id, "out", true);
+    const s1Dev = await registerDevice(s1, "s1", true);
+    const rADev1 = await registerDevice(rA, "rA1", true);
+    const rADev2 = await registerDevice(rA, "rA2", false);
+    const rBDev1 = await registerDevice(rB, "rB1", true);
+    await registerDevice(out, "out", true);
 
     const cA = await createCircle(rA.id, "cA");
     await addMember(cA, s1.id);
@@ -461,7 +441,7 @@ async function main() {
     //    Use a dedicated sender (`sMig`) to stay under the 20/60s create rate limit.
     // ------------------------------------------------------------------
     const sMig = await createConfirmedUser("smig");
-    await registerDevice(sMig.id, "smig", true);
+    await registerDevice(sMig, "smig", true);
     await addMember(cA, sMig.id);
     await grantPermission(rA.id, sMig.id);
 
@@ -474,7 +454,7 @@ async function main() {
       assert.equal(c.status, 201, `migAlarms1 create failed: ${c.text}`);
       migAlarms1.push(c.json.alarm_id);
       createdAlarmIds.push(c.json.alarm_id);
-      const cf = await callFn("alarm-device-sync", rA.token, { action: "confirm_scheduled", alarm_id: c.json.alarm_id, device_id: rADev1.id, precision: "exact" });
+      const cf = await callFn("alarm-device-sync", rADev1.token, { action: "confirm_scheduled", alarm_id: c.json.alarm_id, device_id: rADev1.id, precision: "exact" });
       assert.equal(cf.status, 200);
     }
 
@@ -500,7 +480,7 @@ async function main() {
       assert.equal(c.status, 201, `migAlarms2 create failed: ${c.text}`);
       migAlarms2.push(c.json.alarm_id);
       createdAlarmIds.push(c.json.alarm_id);
-      const cf = await callFn("alarm-device-sync", rA.token, { action: "confirm_scheduled", alarm_id: c.json.alarm_id, device_id: rADev2.id, precision: "exact" });
+      const cf = await callFn("alarm-device-sync", rADev2.token, { action: "confirm_scheduled", alarm_id: c.json.alarm_id, device_id: rADev2.id, precision: "exact" });
       assert.equal(cf.status, 200);
     }
     const startMig2 = await callFn("alarm-device-sync", rA.token, { action: "set_primary_device", device_id: rADev1.id });
@@ -509,7 +489,7 @@ async function main() {
     for (const aid of migAlarms2) {
       const [canc, rel] = await Promise.all([
         callFn("remote-alarms", sMig.token, { action: "cancel", alarm_id: aid }),
-        callFn("alarm-device-sync", rA.token, { action: "confirm_migration_release", alarm_id: aid, device_id: rADev2.id }),
+        callFn("alarm-device-sync", rADev2.token, { action: "confirm_migration_release", alarm_id: aid, device_id: rADev2.id }),
       ]);
       assert.equal(canc.status, 200, `cancel failed: ${canc.text}`);
       assert.ok([200, 409].includes(rel.status), `confirm_migration_release unexpected status ${rel.status}: ${rel.text}`);
@@ -550,8 +530,8 @@ async function main() {
       const uRev = await createConfirmedUser(`rev_${round}`);
       const uSnd = await createConfirmedUser(`revs_${round}`);
       await relaxSettings(uRev.id);
-      const dOld = await registerDevice(uRev.id, `rev_old_${round}`, true);
-      const dNew = await registerDevice(uRev.id, `rev_new_${round}`, false);
+      const dOld = await registerDevice(uRev, `rev_old_${round}`, true);
+      const dNew = await registerDevice(uRev, `rev_new_${round}`, false);
       const cRev = await createCircle(uRev.id, `rev_${round}`);
       await addMember(cRev, uSnd.id);
       await grantPermission(uRev.id, uSnd.id);
@@ -562,23 +542,23 @@ async function main() {
       });
       assert.equal(al.status, 201);
       createdAlarmIds.push(al.json.alarm_id);
-      await callFn("alarm-device-sync", uRev.token, { action: "confirm_scheduled", alarm_id: al.json.alarm_id, device_id: dOld.id, precision: "exact" });
+      await callFn("alarm-device-sync", dOld.token, { action: "confirm_scheduled", alarm_id: al.json.alarm_id, device_id: dOld.id, precision: "exact" });
       await callFn("alarm-device-sync", uRev.token, { action: "set_primary_device", device_id: dNew.id });
 
       const [revRes, recRes] = await Promise.all([
         rpcService("revoke_device_and_force_migrate_tx", { p_user_id: uRev.id, p_revoked_device_id: dOld.id }),
-        callFn("alarm-device-sync", uRev.token, { action: "reconcile_pending", device_id: dOld.id, known_local_alarm_ids: [al.json.alarm_id] }),
+        callFn("alarm-device-sync", dOld.token, { action: "reconcile_pending", device_id: dOld.id, known_local_alarm_ids: [al.json.alarm_id] }),
       ]);
       assert.ok(revRes.status >= 200 && revRes.status < 300, `revoke failed: ${revRes.text}`);
       assert.ok([200, 403].includes(recRes.status), `concurrent reconcile unexpected status: ${recRes.status}`);
       if (recRes.status === 200 && recRes.json.is_primary_alarm_device === true) transientMismatchSeen++;
 
       // Authoritative post-commit reconcile MUST reject revoked device & show migrated alarm on dNew.
-      const postOld = await callFn("alarm-device-sync", uRev.token, { action: "reconcile_pending", device_id: dOld.id, known_local_alarm_ids: [al.json.alarm_id] });
+      const postOld = await callFn("alarm-device-sync", dOld.token, { action: "reconcile_pending", device_id: dOld.id, known_local_alarm_ids: [al.json.alarm_id] });
       assert.equal(postOld.status, 403);
       assert.equal(postOld.json.error.code, "DEVICE_REVOKED_OR_INVALID");
 
-      const postNew = await callFn("alarm-device-sync", uRev.token, { action: "reconcile_pending", device_id: dNew.id, known_local_alarm_ids: [al.json.alarm_id] });
+      const postNew = await callFn("alarm-device-sync", dNew.token, { action: "reconcile_pending", device_id: dNew.id, known_local_alarm_ids: [al.json.alarm_id] });
       assert.equal(postNew.status, 200);
       assert.equal(postNew.json.is_primary_alarm_device, true);
       const entry = postNew.json.known_alarm_resolutions.find((r) => r.alarm_id === al.json.alarm_id);
@@ -640,7 +620,7 @@ async function main() {
       let runningContainer = "";
       try {
         runningContainer = execSync(
-          'docker ps --filter "name=supabase_edge_runtime" --format "{{.Names}}"',
+          `docker ps --filter "name=${EDGE_CONTAINER}" --format "{{.Names}}"`,
           { encoding: "utf8" },
         )
           .split(/\r?\n/)

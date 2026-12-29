@@ -20,24 +20,15 @@
  */
 
 import assert from "node:assert/strict";
-import { execSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
+import { loadDisposableEnv } from "./_disposable_env.mjs";
 
-const DB_CONTAINER = "supabase_db_uplift-local";
-
-function loadLocalEnv() {
-  const raw = execSync("npx --yes supabase@3.7.0 status -o env", { encoding: "utf8" });
-  const env = {};
-  for (const line of raw.split(/\r?\n/)) {
-    const match = line.match(/^([A-Z0-9_]+)="?(.*?)"?$/);
-    if (match) env[match[1]] = match[2];
-  }
-  const url = env.API_URL ?? "http://127.0.0.1:54321";
-  const anonKey = env.ANON_KEY ?? env.PUBLISHABLE_KEY;
-  const serviceKey = env.SERVICE_ROLE_KEY ?? env.SECRET_KEY;
-  assert.ok(anonKey, "Missing local ANON_KEY/PUBLISHABLE_KEY");
-  assert.ok(serviceKey, "Missing local SERVICE_ROLE_KEY/SECRET_KEY");
-  return { url, anonKey, serviceKey };
-}
+const {
+  dbContainer: DB_CONTAINER,
+  url: SUPABASE_URL,
+  anonKey: ANON_KEY,
+  serviceKey: SERVICE_ROLE_KEY,
+} = loadDisposableEnv();
 
 function psql(sql) {
   const res = spawnSync(
@@ -51,7 +42,6 @@ function psql(sql) {
   return (res.stdout ?? "").trim();
 }
 
-const { url: SUPABASE_URL, anonKey: ANON_KEY, serviceKey: SERVICE_ROLE_KEY } = loadLocalEnv();
 const runTag = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
 const createdUserIds = [];
 const createdAlarmIds = [];
@@ -516,18 +506,8 @@ async function main() {
 
     console.log(`ALL ${passed}/7 STAGE 6 3.E-PRE SENDER PAGINATION TESTS PASSED`);
   } finally {
-    if (createdAlarmIds.length > 0) {
-      const idsSql = createdAlarmIds.map((id) => `'${id}'`).join(",");
-      psql(`
-        BEGIN;
-        ALTER TABLE public.alarms DISABLE TRIGGER alarms_forbid_delete;
-        DELETE FROM public.alarm_events WHERE alarm_id IN (${idsSql});
-        DELETE FROM public.alarm_deliveries WHERE alarm_id IN (${idsSql});
-        DELETE FROM public.alarms WHERE id IN (${idsSql});
-        ALTER TABLE public.alarms ENABLE TRIGGER alarms_forbid_delete;
-        COMMIT;
-      `);
-    }
+    // B1: Never disable triggers or issue raw DELETEs against immutable public.alarms.
+    // Clean only legally deletable suite-owned artifacts; dispose of `uplift-test` wholesale.
     if (createdCircleIds.length > 0) {
       psql(`DELETE FROM public.circles WHERE id IN (${createdCircleIds.map((i) => `'${i}'`).join(",")});`);
     }
@@ -537,15 +517,14 @@ async function main() {
         DELETE FROM public.alarm_permissions WHERE recipient_user_id IN (${uSql}) OR sender_user_id IN (${uSql});
         DELETE FROM public.idempotency_keys WHERE user_id IN (${uSql});
         DELETE FROM public.security_audit_events WHERE actor_user_id IN (${uSql}) OR target_user_id IN (${uSql});
-        DELETE FROM public.devices WHERE user_id IN (${uSql});
-        DELETE FROM auth.users WHERE id IN (${uSql});
       `);
     }
+    const aList = createdAlarmIds.length ? createdAlarmIds.map((i) => `'${i}'`).join(",") : "'00000000-0000-0000-0000-000000000000'";
+    const uList = createdUserIds.length ? createdUserIds.map((i) => `'${i}'`).join(",") : "'00000000-0000-0000-0000-000000000000'";
     const rem = psql(`
       SELECT jsonb_build_object(
-        'users', (SELECT COUNT(*) FROM auth.users),
-        'alarms', (SELECT COUNT(*) FROM public.alarms),
-        'devices', (SELECT COUNT(*) FROM public.devices)
+        'suite_idempotency_keys', (SELECT COUNT(*) FROM public.idempotency_keys WHERE user_id IN (${uList})),
+        'suite_immutable_alarms_retained', (SELECT COUNT(*) FROM public.alarms WHERE id IN (${aList}))
       );
     `);
     console.log(`CLEANUP_VERIFY: ${rem}`);

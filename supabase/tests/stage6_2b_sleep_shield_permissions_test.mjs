@@ -8,24 +8,13 @@
  */
 
 import assert from "node:assert/strict";
-import { execSync } from "node:child_process";
+import { loadDisposableEnv } from "./_disposable_env.mjs";
 
-function loadLocalEnv() {
-  const raw = execSync("npx --yes supabase@3.7.0 status -o env", { encoding: "utf8" });
-  const env = {};
-  for (const line of raw.split(/\r?\n/)) {
-    const match = line.match(/^([A-Z0-9_]+)="?(.*?)"?$/);
-    if (match) env[match[1]] = match[2];
-  }
-  const url = env.API_URL ?? "http://127.0.0.1:54321";
-  const anonKey = env.ANON_KEY ?? env.PUBLISHABLE_KEY;
-  const serviceKey = env.SERVICE_ROLE_KEY ?? env.SECRET_KEY;
-  assert.ok(anonKey, "Missing local ANON_KEY/PUBLISHABLE_KEY");
-  assert.ok(serviceKey, "Missing local SERVICE_ROLE_KEY/SECRET_KEY");
-  return { url, anonKey, serviceKey };
-}
-
-const { url: SUPABASE_URL, anonKey: ANON_KEY, serviceKey: SERVICE_ROLE_KEY } = loadLocalEnv();
+const {
+  url: SUPABASE_URL,
+  anonKey: ANON_KEY,
+  serviceKey: SERVICE_ROLE_KEY,
+} = loadDisposableEnv();
 const runTag = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
 const createdUserIds = [];
 
@@ -67,7 +56,31 @@ async function createConfirmedUser(label) {
   });
   const session = await login.json();
   assert.equal(login.status, 200, `login ${label} failed`);
-  return { id: created.json.id, token: session.access_token };
+  return { id: created.json.id, email, password, token: session.access_token };
+}
+
+async function registerDeviceWithNewSession(user, tag, deviceName, isPrimary) {
+  const login = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+    method: "POST",
+    headers: { apikey: ANON_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ email: user.email, password: user.password }),
+  });
+  const session = await login.json();
+  assert.equal(login.status, 200, `device login ${tag} failed`);
+
+  const res = await callFn("register-device", session.access_token, {
+    action: "register",
+    platform: "android",
+    fcm_token: `s62b_${tag}_${runTag}`,
+    device_name: deviceName,
+    app_version: "1.0",
+    os_version: "16",
+    is_primary_alarm_device: isPrimary,
+    notifications_enabled: true,
+    exact_alarm_available: true,
+  });
+  assert.equal(res.status, 200, `register-device ${tag} failed (${res.status}): ${res.text}`);
+  return { id: res.json.device_id, token: session.access_token };
 }
 
 async function callFn(name, token, body, opts = {}) {
@@ -113,17 +126,12 @@ async function rpcService(fn, args) {
 }
 
 async function cleanup() {
+  // B1: Never disable triggers or issue raw DELETEs against immutable public.alarms.
+  // Run HTTP integration suites against a disposable `uplift-test` environment and
+  // clean only legally deletable non-immutable artifacts here.
   for (const uid of createdUserIds) {
-    await adminRequest(`/rest/v1/alarms?or=(recipient_user_id.eq.${uid},requested_by_user_id.eq.${uid})`, { method: "DELETE" });
-  }
-  for (const uid of createdUserIds) {
+    await adminRequest(`/rest/v1/security_audit_events?or=(actor_user_id.eq.${uid},target_user_id.eq.${uid})`, { method: "DELETE" });
     await adminRequest(`/rest/v1/circles?owner_user_id=eq.${uid}`, { method: "DELETE" });
-  }
-  for (const uid of createdUserIds) {
-    await adminRequest(`/rest/v1/devices?user_id=eq.${uid}`, { method: "DELETE" });
-  }
-  for (const uid of createdUserIds) {
-    await adminRequest(`/auth/v1/admin/users/${uid}`, { method: "DELETE" });
   }
 }
 
@@ -182,17 +190,9 @@ async function main() {
     console.log("PASS 3: Content-Type (415), malformed JSON (400), >16KB (413), validation errors");
     passed++;
 
-    // Setup devices, Circle, and alarm for recipient & sender.
-    const dev1 = await rpcService("upsert_device_registration", {
-      p_user_id: recip.id, p_platform: "android", p_fcm_token: `s62b_d1_${runTag}`,
-      p_device_name: "Pixel A", p_app_version: "1.0", p_os_version: "16",
-      p_is_primary_alarm_device: true, p_notifications_enabled: true, p_exact_alarm_available: true,
-    });
-    const dev2 = await rpcService("upsert_device_registration", {
-      p_user_id: recip.id, p_platform: "android", p_fcm_token: `s62b_d2_${runTag}`,
-      p_device_name: "Pixel B", p_app_version: "1.0", p_os_version: "16",
-      p_is_primary_alarm_device: false, p_notifications_enabled: true, p_exact_alarm_available: true,
-    });
+    // Setup devices (session-bound via register-device), Circle, and alarm for recipient & sender.
+    const dev1 = await registerDeviceWithNewSession(recip, "d1", "Pixel A", true);
+    const dev2 = await registerDeviceWithNewSession(recip, "d2", "Pixel B", false);
     const circle = await rpcService("create_circle_tx", {
       p_owner_id: sender.id, p_name: "S62B Circle", p_description: "Test", p_idempotency_key: `s62b-c-${runTag}`,
     });

@@ -15,23 +15,13 @@ import { execSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { loadDisposableEnv } from "./_disposable_env.mjs";
 
-function loadLocalEnv() {
-  const raw = execSync("npx --yes supabase@3.7.0 status -o env", { encoding: "utf8" });
-  const env = {};
-  for (const line of raw.split(/\r?\n/)) {
-    const match = line.match(/^([A-Z0-9_]+)="?(.*?)"?$/);
-    if (match) env[match[1]] = match[2];
-  }
-  const url = env.API_URL ?? "http://127.0.0.1:54321";
-  const anonKey = env.ANON_KEY ?? env.PUBLISHABLE_KEY;
-  const serviceKey = env.SERVICE_ROLE_KEY ?? env.SECRET_KEY;
-  assert.ok(anonKey, "Missing local ANON_KEY/PUBLISHABLE_KEY");
-  assert.ok(serviceKey, "Missing local SERVICE_ROLE_KEY/SECRET_KEY");
-  return { url, anonKey, serviceKey };
-}
-
-const { url: SUPABASE_URL, anonKey: ANON_KEY, serviceKey: SERVICE_ROLE_KEY } = loadLocalEnv();
+const {
+  url: SUPABASE_URL,
+  anonKey: ANON_KEY,
+  serviceKey: SERVICE_ROLE_KEY,
+} = loadDisposableEnv();
 const runTag = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
 const createdUserIds = [];
 const createdAlarmIds = [];
@@ -83,7 +73,7 @@ async function createConfirmedUser(label) {
   });
   const session = await login.json();
   assert.equal(login.status, 200, `login ${label} failed`);
-  return { id: created.json.id, token: session.access_token };
+  return { id: created.json.id, email, password, token: session.access_token };
 }
 
 async function callFn(name, token, body, opts = {}) {
@@ -137,18 +127,33 @@ function assertNoForbiddenFields(text, label) {
   }
 }
 
-async function registerDevice(userId, tag, isPrimary = true) {
-  const dev = await rpcService("upsert_device_registration", {
-    p_user_id: userId,
-    p_platform: "android",
-    p_fcm_token: `s62c_tok_${tag}_${runTag}`,
-    p_device_name: `S62C ${tag}`,
-    p_is_primary_alarm_device: isPrimary,
-    p_notifications_enabled: true,
-    p_exact_alarm_available: true,
+async function registerDevice(user, tag, isPrimary = true) {
+  const login = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+    method: "POST",
+    headers: { apikey: ANON_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ email: user.email, password: user.password }),
   });
-  createdDeviceIds.push(dev.id);
-  return dev;
+  const session = await login.json();
+  assert.equal(login.status, 200, `device login ${tag} failed`);
+
+  const fcmToken = `s62c_tok_${tag}_${runTag}`;
+  const res = await callFn("register-device", session.access_token, {
+    action: "register",
+    platform: "android",
+    fcm_token: fcmToken,
+    device_name: `S62C ${tag}`,
+    is_primary_alarm_device: isPrimary,
+    notifications_enabled: true,
+    exact_alarm_available: true,
+  });
+  assert.equal(res.status, 200, `register-device ${tag} failed (${res.status}): ${res.text}`);
+  createdDeviceIds.push(res.json.device_id);
+  return {
+    id: res.json.device_id,
+    token: session.access_token,
+    fcm_token: fcmToken,
+    is_primary_alarm_device: res.json.is_primary_alarm_device,
+  };
 }
 
 async function createCircleAndAddMember(ownerId, memberId, tag) {
@@ -222,29 +227,15 @@ async function cleanup() {
       // ignore
     }
   }
+  // B1: Never disable triggers or issue raw DELETEs against immutable public.alarms.
+  // Run HTTP integration suites against a disposable `uplift-test` environment and
+  // clean only legally deletable non-immutable artifacts here.
   for (const uid of createdUserIds) {
     await adminRequest(`/rest/v1/security_audit_events?or=(actor_user_id.eq.${uid},target_user_id.eq.${uid})`, { method: "DELETE" });
-  }
-  for (const aid of createdAlarmIds) {
-    await adminRequest(`/rest/v1/alarm_deliveries?alarm_id=eq.${aid}`, { method: "DELETE" });
-    await adminRequest(`/rest/v1/alarm_events?alarm_id=eq.${aid}`, { method: "DELETE" });
-    await adminRequest(`/rest/v1/alarm_followups?alarm_id=eq.${aid}`, { method: "DELETE" });
-    await adminRequest(`/rest/v1/alarms?id=eq.${aid}`, { method: "DELETE" });
-  }
-  for (const uid of createdUserIds) {
-    await adminRequest(`/rest/v1/alarms?or=(recipient_user_id.eq.${uid},requested_by_user_id.eq.${uid})`, { method: "DELETE" });
+    await adminRequest(`/rest/v1/idempotency_keys?user_id=eq.${uid}`, { method: "DELETE" });
   }
   for (const cid of createdCircleIds) {
     await adminRequest(`/rest/v1/circles?id=eq.${cid}`, { method: "DELETE" });
-  }
-  for (const uid of createdUserIds) {
-    await adminRequest(`/rest/v1/circles?owner_user_id=eq.${uid}`, { method: "DELETE" });
-  }
-  for (const uid of createdUserIds) {
-    await adminRequest(`/rest/v1/devices?user_id=eq.${uid}`, { method: "DELETE" });
-  }
-  for (const uid of createdUserIds) {
-    await adminRequest(`/auth/v1/admin/users/${uid}`, { method: "DELETE" });
   }
 }
 
@@ -281,11 +272,11 @@ async function main() {
     await relaxSettings(recip.id);
     await relaxSettings(recipBlock.id);
 
-    const senderDev = await registerDevice(sender.id, "sender_p1", true);
-    const recipDev1 = await registerDevice(recip.id, "recip_p1", true);
-    const recipDev2 = await registerDevice(recip.id, "recip_p2", false);
-    const recipBlockDev = await registerDevice(recipBlock.id, "recipblk_p1", true);
-    const outsiderDev = await registerDevice(outsider.id, "outsider_p1", true);
+    const senderDev = await registerDevice(sender, "sender_p1", true);
+    const recipDev1 = await registerDevice(recip, "recip_p1", true);
+    const recipDev2 = await registerDevice(recip, "recip_p2", false);
+    const recipBlockDev = await registerDevice(recipBlock, "recipblk_p1", true);
+    const outsiderDev = await registerDevice(outsider, "outsider_p1", true);
 
     const circleId = await createCircleAndAddMember(recip.id, sender.id, "main");
     await grantPermission(recip.id, sender.id);
@@ -396,8 +387,8 @@ async function main() {
     const outCancel = await callFn("remote-alarms", outsider.token, { action: "cancel", alarm_id: alarm1Id });
     assert.equal(outCancel.status, 404);
 
-    // Sender cannot act as recipient on alarm-device-sync.
-    const senderConfirm = await callFn("alarm-device-sync", sender.token, {
+    // Sender's own bound device cannot act as recipient on alarm-device-sync.
+    const senderConfirm = await callFn("alarm-device-sync", senderDev.token, {
       action: "confirm_scheduled",
       alarm_id: alarm1Id,
       device_id: senderDev.id,
@@ -418,7 +409,7 @@ async function main() {
     // ------------------------------------------------------------------
     // 5. Schedule confirmation (exact required), replay & sender status_update delivery
     // ------------------------------------------------------------------
-    const inexact = await callFn("alarm-device-sync", recip.token, {
+    const inexact = await callFn("alarm-device-sync", recipDev1.token, {
       action: "confirm_scheduled",
       alarm_id: alarm1Id,
       device_id: recipDev1.id,
@@ -427,7 +418,7 @@ async function main() {
     assert.equal(inexact.status, 400);
     assert.equal(inexact.json.error.code, "EXACT_ALARM_REQUIRED");
 
-    const conf1 = await callFn("alarm-device-sync", recip.token, {
+    const conf1 = await callFn("alarm-device-sync", recipDev1.token, {
       action: "confirm_scheduled",
       alarm_id: alarm1Id,
       device_id: recipDev1.id,
@@ -446,7 +437,7 @@ async function main() {
     assert.equal(statusDeliv.json[0].status, "mock_sent");
 
     // Idempotent replay does NOT throw or duplicate status_update delivery.
-    const conf1Replay = await callFn("alarm-device-sync", recip.token, {
+    const conf1Replay = await callFn("alarm-device-sync", recipDev1.token, {
       action: "confirm_scheduled",
       alarm_id: alarm1Id,
       device_id: recipDev1.id,
@@ -473,7 +464,7 @@ async function main() {
     const alarmFailId = cFail.json.alarm_id;
     createdAlarmIds.push(alarmFailId);
 
-    const repFail = await callFn("alarm-device-sync", recip.token, {
+    const repFail = await callFn("alarm-device-sync", recipDev1.token, {
       action: "report_scheduling_failed",
       alarm_id: alarmFailId,
       device_id: recipDev1.id,
@@ -503,14 +494,21 @@ async function main() {
     });
     assert.equal(retryForeignDev.status, 403, "sender must not retry with recipient's device");
 
-    const retryOwnDev = await callFn("remote-alarms", sender.token, {
+    const retryUnboundSession = await callFn("remote-alarms", sender.token, {
+      action: "retry_failed",
+      alarm_id: alarmFailId,
+      device_id: senderDev.id,
+    });
+    assert.equal(retryUnboundSession.status, 403, "different session must not retry using senderDev");
+
+    const retryOwnDev = await callFn("remote-alarms", senderDev.token, {
       action: "retry_failed",
       alarm_id: alarmFailId,
       device_id: senderDev.id,
     });
     assert.equal(retryOwnDev.status, 404, "sender must not retry recipient's failed alarm");
 
-    const recipRetry = await callFn("remote-alarms", recip.token, {
+    const recipRetry = await callFn("remote-alarms", recipDev1.token, {
       action: "retry_failed",
       alarm_id: alarmFailId,
       device_id: recipDev1.id,
@@ -518,7 +516,7 @@ async function main() {
     assert.equal(recipRetry.status, 200, `retry_failed failed: ${recipRetry.text}`);
     assert.equal(recipRetry.json.status, "pending_device");
 
-    const confRetry = await callFn("alarm-device-sync", recip.token, {
+    const confRetry = await callFn("alarm-device-sync", recipDev1.token, {
       action: "confirm_scheduled",
       alarm_id: alarmFailId,
       device_id: recipDev1.id,
@@ -543,7 +541,7 @@ async function main() {
     assert.equal(cancelReplay.json.status, "cancel_requested");
     assert.equal(cancelReplay.json.replayed, true);
 
-    const confCancel = await callFn("alarm-device-sync", recip.token, {
+    const confCancel = await callFn("alarm-device-sync", recipDev1.token, {
       action: "confirm_cancelled",
       alarm_id: alarm1Id,
       device_id: recipDev1.id,
@@ -551,7 +549,7 @@ async function main() {
     assert.equal(confCancel.status, 200);
     assert.equal(confCancel.json.status, "cancelled");
 
-    const confCancelReplay = await callFn("alarm-device-sync", recip.token, {
+    const confCancelReplay = await callFn("alarm-device-sync", recipDev1.token, {
       action: "confirm_cancelled",
       alarm_id: alarm1Id,
       device_id: recipDev1.id,
@@ -568,7 +566,7 @@ async function main() {
     const recipAllowed = await callFn("remote-alarms", recip.token, { action: "cancel", alarm_id: alarmFailId });
     assert.equal(recipAllowed.status, 200);
     assert.equal(recipAllowed.json.status, "cancel_requested");
-    const recipCancelAck = await callFn("alarm-device-sync", recip.token, {
+    const recipCancelAck = await callFn("alarm-device-sync", recipDev1.token, {
       action: "confirm_cancelled",
       alarm_id: alarmFailId,
       device_id: recipDev1.id,
@@ -592,7 +590,7 @@ async function main() {
     const alarmMigId = cMig.json.alarm_id;
     createdAlarmIds.push(alarmMigId);
 
-    const confMig1 = await callFn("alarm-device-sync", recip.token, {
+    const confMig1 = await callFn("alarm-device-sync", recipDev1.token, {
       action: "confirm_scheduled",
       alarm_id: alarmMigId,
       device_id: recipDev1.id,
@@ -619,7 +617,7 @@ async function main() {
     assert.ok(!senderMigTl.json.events.some((e) => e.event_type === "migration_requested" || e.event_type === "migrated"));
 
     // Old device releases -> new device receives ALARM_SCHEDULE_REQUESTED and confirms.
-    const relMig = await callFn("alarm-device-sync", recip.token, {
+    const relMig = await callFn("alarm-device-sync", recipDev1.token, {
       action: "confirm_migration_release",
       alarm_id: alarmMigId,
       device_id: recipDev1.id,
@@ -629,7 +627,7 @@ async function main() {
     assert.equal(relMig.json.status, "pending_device");
     assert.equal(relMig.json.migration_state, "awaiting_new_schedule");
 
-    const confMig2 = await callFn("alarm-device-sync", recip.token, {
+    const confMig2 = await callFn("alarm-device-sync", recipDev2.token, {
       action: "confirm_scheduled",
       alarm_id: alarmMigId,
       device_id: recipDev2.id,
@@ -639,7 +637,12 @@ async function main() {
     assert.equal(confMig2.json.outcome, "scheduled");
 
     // Force-revoke a device with residual offline warning & zero leaked tokens.
-    const recipDev3 = await registerDevice(recip.id, "recip_p3", true);
+    // F1: Registering recipDev3 while recipDev2 is primary MUST NOT hijack primary;
+    // explicit promotion MUST use `set_primary_device`.
+    const recipDev3 = await registerDevice(recip, "recip_p3", true);
+    assert.equal(recipDev3.is_primary_alarm_device, false, "F1: register must not demote existing primary recipDev2");
+    const promoteDev3 = await callFn("alarm-device-sync", recip.token, { action: "set_primary_device", device_id: recipDev3.id });
+    assert.equal(promoteDev3.status, 200, `promote recipDev3 failed: ${promoteDev3.text}`);
     const cForce = await callFn("remote-alarms", sender.token, {
       action: "create",
       recipient_user_id: recip.id,
@@ -650,8 +653,9 @@ async function main() {
     const alarmForceId = cForce.json.alarm_id;
     createdAlarmIds.push(alarmForceId);
     // Make recipDev2 primary first so force-revoking recipDev3 migrates onto recipDev2.
-    await callFn("alarm-device-sync", recip.token, { action: "set_primary_device", device_id: recipDev2.id });
-    await callFn("alarm-device-sync", recip.token, { action: "confirm_scheduled", alarm_id: alarmForceId, device_id: recipDev3.id, precision: "exact" });
+    const promoteDev2 = await callFn("alarm-device-sync", recip.token, { action: "set_primary_device", device_id: recipDev2.id });
+    assert.equal(promoteDev2.status, 200, `promote recipDev2 failed: ${promoteDev2.text}`);
+    await callFn("alarm-device-sync", recipDev3.token, { action: "confirm_scheduled", alarm_id: alarmForceId, device_id: recipDev3.id, precision: "exact" });
     const forceRev = await callFn("alarm-device-sync", recip.token, {
       action: "force_revoke_device_and_migrate",
       device_id: recipDev3.id,
@@ -665,7 +669,7 @@ async function main() {
     // ------------------------------------------------------------------
     // 9. Lifecycle events, bounded 24h offline confirm_wakeup & post-grace report_missed
     // ------------------------------------------------------------------
-    const trig = await callFn("alarm-device-sync", recip.token, {
+    const trig = await callFn("alarm-device-sync", recipDev2.token, {
       action: "report_lifecycle",
       alarm_id: alarmMigId,
       device_id: recipDev2.id,
@@ -675,7 +679,7 @@ async function main() {
     assert.equal(trig.status, 200);
     assert.equal(trig.json.status, "triggered");
 
-    const wakeup = await callFn("alarm-device-sync", recip.token, {
+    const wakeup = await callFn("alarm-device-sync", recipDev2.token, {
       action: "report_lifecycle",
       alarm_id: alarmMigId,
       device_id: recipDev2.id,
@@ -695,11 +699,11 @@ async function main() {
     });
     const alarmMissId = cMiss.json.alarm_id;
     createdAlarmIds.push(alarmMissId);
-    await callFn("alarm-device-sync", recip.token, { action: "confirm_scheduled", alarm_id: alarmMissId, device_id: recipDev2.id, precision: "exact" });
+    await callFn("alarm-device-sync", recipDev2.token, { action: "confirm_scheduled", alarm_id: alarmMissId, device_id: recipDev2.id, precision: "exact" });
 
     // Inside 15m grace window:
     await patchAlarm(alarmMissId, { scheduled_at: pastIso(5) });
-    const missGrace = await callFn("alarm-device-sync", recip.token, {
+    const missGrace = await callFn("alarm-device-sync", recipDev2.token, {
       action: "report_missed",
       alarm_id: alarmMissId,
       device_id: recipDev2.id,
@@ -709,7 +713,7 @@ async function main() {
 
     // Past 15m grace window:
     await patchAlarm(alarmMissId, { scheduled_at: pastIso(25) });
-    const missOk = await callFn("alarm-device-sync", recip.token, {
+    const missOk = await callFn("alarm-device-sync", recipDev2.token, {
       action: "report_missed",
       alarm_id: alarmMissId,
       device_id: recipDev2.id,
@@ -718,7 +722,7 @@ async function main() {
     assert.equal(missOk.json.status, "expired");
     assert.equal(missOk.json.expiry_outcome, "missed_reported_by_device");
 
-    const missReplay = await callFn("alarm-device-sync", recip.token, {
+    const missReplay = await callFn("alarm-device-sync", recipDev2.token, {
       action: "report_missed",
       alarm_id: alarmMissId,
       device_id: recipDev2.id,
@@ -731,7 +735,7 @@ async function main() {
     // ------------------------------------------------------------------
     // 10. Authoritative reconcile_pending 1-to-1 resolutions & TOO_MANY_ALARM_IDS
     // ------------------------------------------------------------------
-    const tooMany = await callFn("alarm-device-sync", recip.token, {
+    const tooMany = await callFn("alarm-device-sync", recipDev2.token, {
       action: "reconcile_pending",
       device_id: recipDev2.id,
       known_local_alarm_ids: Array.from({ length: 201 }, () => alarm1Id),
@@ -740,7 +744,7 @@ async function main() {
     assert.equal(tooMany.json.error.code, "TOO_MANY_ALARM_IDS");
 
     const missingId = "00000000-0000-4000-8000-000000000777";
-    const rec = await callFn("alarm-device-sync", recip.token, {
+    const rec = await callFn("alarm-device-sync", recipDev2.token, {
       action: "reconcile_pending",
       device_id: recipDev2.id,
       known_local_alarm_ids: [alarm1Id, alarmMigId, alarmMissId, missingId],
@@ -787,7 +791,7 @@ async function main() {
     assert.equal(recipBlkGet.json.alarm.cancel_reason, "user_blocked");
 
     // In-flight confirm_scheduled sees cancel_requested & must_cancel_local=true.
-    const lateConfirm = await callFn("alarm-device-sync", recipBlock.token, {
+    const lateConfirm = await callFn("alarm-device-sync", recipBlockDev.token, {
       action: "confirm_scheduled",
       alarm_id: alarmBlk1,
       device_id: recipBlockDev.id,
@@ -817,7 +821,7 @@ async function main() {
     });
     const recipRevGet = await callFn("remote-alarms", recipBlock.token, { action: "get", alarm_id: alarmBlk2 });
     assert.equal(recipRevGet.json.alarm.cancel_reason, "cancelled");
-    const recipRevRec = await callFn("alarm-device-sync", recipBlock.token, {
+    const recipRevRec = await callFn("alarm-device-sync", recipBlockDev.token, {
       action: "reconcile_pending",
       device_id: recipBlockDev.id,
       known_local_alarm_ids: [alarmBlk2],

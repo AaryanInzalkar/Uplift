@@ -13,14 +13,21 @@
  * 3. Migration 007 — alarm physical-delete protection, immutability, XID tracking,
  *    3 lifecycle NULL/reason guards, and frozen-window sender recovery pagination RPC.
  *
- * Teardown removes ONLY this suite's ephemeral synthetic UUIDs (re-enabling triggers atomically).
+ * Teardown cleans only legally deletable non-immutable artifacts; destroy the
+ * disposable `uplift-test` stack wholesale (never disables triggers).
  */
 
 import { spawn, spawnSync } from "node:child_process";
+import { loadDisposableEnv } from "./_disposable_env.mjs";
 
-const CONTAINER = "supabase_db_uplift-local";
-const EDGE_CONTAINER = "supabase_edge_runtime_uplift-local";
-const BASE = "http://127.0.0.1:54321";
+const {
+  dbContainer: CONTAINER,
+  edgeContainer: EDGE_CONTAINER,
+  url: BASE,
+  anonKey: ANON_KEY,
+  serviceKey: SERVICE_ROLE_KEY,
+  jwtSecret: JWT_SECRET,
+} = loadDisposableEnv({ includeDockerEdgeEnv: true });
 const RUN_TAG = `3d0_${Date.now()}`;
 
 let passed = 0;
@@ -41,19 +48,6 @@ async function test(name, fn) {
   } catch (err) {
     console.error(`FAIL: ${name} -> ${err.message}`);
   }
-}
-
-function getContainerEnv(names) {
-  const out = spawnSync("docker", ["exec", EDGE_CONTAINER, "printenv"], { encoding: "utf8" });
-  if (out.status !== 0) throw new Error("Unable to read local runtime env");
-  const map = {};
-  for (const line of out.stdout.split(/\r?\n/)) {
-    const idx = line.indexOf("=");
-    if (idx <= 0) continue;
-    const k = line.slice(0, idx);
-    if (names.includes(k)) map[k] = line.slice(idx + 1);
-  }
-  return map;
 }
 
 function psql(sql, { allowError = false } = {}) {
@@ -120,9 +114,11 @@ async function callRegisterDevice(anonKey, bearerToken, bodyObj) {
 }
 
 async function main() {
-  const env = getContainerEnv(["SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_INTERNAL_JWT_SECRET"]);
-  const ANON = env.SUPABASE_ANON_KEY;
-  const SVC = env.SUPABASE_SERVICE_ROLE_KEY;
+  const ANON = ANON_KEY;
+  const SVC = SERVICE_ROLE_KEY;
+  if (!JWT_SECRET) {
+    throw new Error("Missing SUPABASE_INTERNAL_JWT_SECRET/JWT_SECRET from disposable container");
+  }
 
   const users = [];
   const createdCircleIds = [];
@@ -219,7 +215,7 @@ async function main() {
       const nowSec = Math.floor(Date.now() / 1000);
       const hdr = b64UrlEncode(Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })));
       const pld = b64UrlEncode(Buffer.from(JSON.stringify({ sub: uA.id, role: "authenticated", session_id: tokA1.sessionId, iat: nowSec, exp: nowSec + 3600, amr: [{ method: "password", timestamp: nowSec }] })));
-      const hk = await crypto.subtle.importKey("raw", Buffer.from(env.SUPABASE_INTERNAL_JWT_SECRET), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+      const hk = await crypto.subtle.importKey("raw", Buffer.from(JWT_SECRET), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
       const hsJwt = `${hdr}.${pld}.${b64UrlEncode(await crypto.subtle.sign("HMAC", hk, Buffer.from(`${hdr}.${pld}`)))}`;
 
       const parts = tokA1.accessToken.split(".");
@@ -456,18 +452,8 @@ async function main() {
       }
     });
   } finally {
-    if (createdAlarmIds.length > 0) {
-      const idsSql = createdAlarmIds.map((id) => `'${id}'`).join(",");
-      psql(`
-        BEGIN;
-        ALTER TABLE public.alarms DISABLE TRIGGER alarms_forbid_delete;
-        DELETE FROM public.alarm_events WHERE alarm_id IN (${idsSql});
-        DELETE FROM public.alarm_deliveries WHERE alarm_id IN (${idsSql});
-        DELETE FROM public.alarms WHERE id IN (${idsSql});
-        ALTER TABLE public.alarms ENABLE TRIGGER alarms_forbid_delete;
-        COMMIT;
-      `);
-    }
+    // B1: Never disable triggers or issue raw DELETEs against immutable tables.
+    // Clean only legally deletable non-immutable artifacts; destroy `uplift-test` wholesale.
     if (createdCircleIds.length > 0) {
       psql(`DELETE FROM public.circles WHERE id IN (${createdCircleIds.map((i) => `'${i}'`).join(",")});`);
     }
@@ -477,15 +463,17 @@ async function main() {
         DELETE FROM public.user_blocks WHERE blocker_user_id IN (${uSql}) OR blocked_user_id IN (${uSql});
         DELETE FROM public.device_re_enrollment_authorizations WHERE user_id IN (${uSql});
         DELETE FROM public.security_audit_events WHERE actor_user_id IN (${uSql}) OR target_user_id IN (${uSql});
-        DELETE FROM public.devices WHERE user_id IN (${uSql});
-        DELETE FROM auth.users WHERE id IN (${uSql});
       `);
     }
+    const uList = users.length ? users.map((i) => `'${i}'`).join(",") : "'00000000-0000-0000-0000-000000000000'";
+    const aList = createdAlarmIds.length ? createdAlarmIds.map((i) => `'${i}'`).join(",") : "'00000000-0000-0000-0000-000000000000'";
     const rem = psql(`
       SELECT jsonb_build_object(
-        'users', (SELECT COUNT(*) FROM auth.users WHERE id IN (${users.length ? users.map((i) => `'${i}'`).join(",") : "'00000000-0000-0000-0000-000000000000'"})),
-        'alarms', (SELECT COUNT(*) FROM public.alarms WHERE id IN (${createdAlarmIds.length ? createdAlarmIds.map((i) => `'${i}'`).join(",") : "'00000000-0000-0000-0000-000000000000'"})),
-        'devices', (SELECT COUNT(*) FROM public.devices WHERE id IN (${createdDeviceIds.length ? createdDeviceIds.map((i) => `'${i}'`).join(",") : "'00000000-0000-0000-0000-000000000000'"}))
+        'suite_user_blocks', (SELECT COUNT(*) FROM public.user_blocks WHERE blocker_user_id IN (${uList}) OR blocked_user_id IN (${uList})),
+        'suite_reenroll_auths', (SELECT COUNT(*) FROM public.device_re_enrollment_authorizations WHERE user_id IN (${uList})),
+        'suite_security_audit_events', (SELECT COUNT(*) FROM public.security_audit_events WHERE actor_user_id IN (${uList}) OR target_user_id IN (${uList})),
+        'suite_immutable_alarms_retained', (SELECT COUNT(*) FROM public.alarms WHERE id IN (${aList})),
+        'suite_immutable_revocation_events_retained', (SELECT COUNT(*) FROM public.device_revocation_events WHERE user_id IN (${uList}))
       );
     `).stdout;
     console.log("CLEANUP_VERIFY:", rem);
