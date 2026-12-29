@@ -178,4 +178,70 @@ interface LocalAlarmDao {
         """,
     )
     suspend fun getActiveSnoozedRemoteAlarms(ownerUserId: String): List<LocalAlarmEntity>
+
+    @Query(
+        """
+        SELECT id FROM local_alarms
+        WHERE owner_user_id = :ownerUserId
+          AND alarm_type = 'REMOTE'
+        """,
+    )
+    suspend fun getRemoteAlarmIdsForUser(ownerUserId: String): List<String>
+
+    @Query(
+        """
+        SELECT la.id FROM local_alarms la
+        WHERE la.owner_user_id = :ownerUserId
+          AND la.alarm_type = 'REMOTE'
+          AND (
+              la.requires_reconcile_before_ring = 1
+              OR la.sync_status != 'SYNCED'
+              OR la.status NOT IN ('CANCELLED', 'COMPLETED', 'MISSED')
+              OR la.server_status IS NULL
+              OR la.server_status IN ('pending_device', 'scheduled', 'cancel_requested', 'triggered')
+              OR EXISTS (
+                  SELECT 1 FROM remote_alarm_outbox ro
+                  WHERE ro.alarm_id = la.id
+                    AND ro.status IN ('PENDING', 'IN_FLIGHT')
+              )
+              OR EXISTS (
+                  SELECT 1 FROM alarm_instances ai
+                  WHERE ai.alarm_id = la.id
+                    AND (
+                        ai.state IN ('RINGING', 'SNOOZED')
+                        OR (ai.state = 'UNCONFIRMED' AND ai.resolution_reason IN ('USER_STOPPED', 'SUPERSEDED'))
+                        OR ai.server_sync_state = 'PENDING_SYNC'
+                    )
+              )
+          )
+        """,
+    )
+    suspend fun getReconcilableRemoteAlarmIdsForUser(ownerUserId: String): List<String>
+
+    @Query(
+        """
+        SELECT * FROM alarm_instances
+        WHERE alarm_id = :alarmId
+        ORDER BY created_at_epoch_ms DESC
+        """,
+    )
+    suspend fun getInstancesForAlarm(alarmId: String): List<AlarmInstanceEntity>
+
+    @Query(
+        """
+        SELECT ai.* FROM alarm_instances ai
+        INNER JOIN local_alarms la ON la.id = ai.alarm_id
+        WHERE la.owner_user_id = :ownerUserId
+          AND la.alarm_type = 'REMOTE'
+          AND ai.state = 'UNCONFIRMED'
+          AND ai.resolution_reason IN ('USER_STOPPED', 'SUPERSEDED')
+          AND ai.confirmation_deadline_epoch_ms IS NOT NULL
+          AND ai.confirmation_deadline_epoch_ms <= :nowEpochMs
+        ORDER BY ai.confirmation_deadline_epoch_ms ASC
+        """,
+    )
+    suspend fun getUnconfirmedUserStoppedRemoteInstances(
+        ownerUserId: String,
+        nowEpochMs: Long,
+    ): List<AlarmInstanceEntity>
 }

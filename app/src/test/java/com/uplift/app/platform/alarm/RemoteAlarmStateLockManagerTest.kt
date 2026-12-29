@@ -5,6 +5,11 @@
 
 package com.uplift.app.platform.alarm
 
+import com.uplift.app.core.security.AccountCleanupStage
+import com.uplift.app.core.security.AccountTransitionBarrier
+import com.uplift.app.core.security.BarrierResult
+import com.uplift.app.core.security.BarrierStateStore
+
 import com.uplift.app.platform.alarm.RemoteAlarmStateLockManager.AlarmLockToken
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CopyableThreadContextElement
@@ -409,5 +414,108 @@ class RemoteAlarmStateLockManagerTest {
         }
 
         assertEquals(listOf("r1", "w2", "r2"), lmEvents)
+    }
+
+    @Test
+    fun a7_withSharedCleanupLock_allowsReadersExcludesCleanupAndPreservesGlobalLockOrder() = runBlocking {
+        val lockManager = RemoteAlarmStateLockManager()
+        val activeShared = AtomicInteger(0)
+        val activeExclusive = AtomicInteger(0)
+        val overlapViolations = AtomicInteger(0)
+        val bothSharedActive = CompletableDeferred<Unit>()
+        val releaseShared = CompletableDeferred<Unit>()
+
+        // Prove withSharedCleanupLock runs concurrently with withAlarmLock (both readers).
+        withTimeout(5_000L) {
+            val r1 = launch(Dispatchers.Default) {
+                lockManager.withSharedCleanupLock {
+                    if (activeShared.incrementAndGet() >= 2) bothSharedActive.complete(Unit)
+                    releaseShared.await()
+                    activeShared.decrementAndGet()
+                }
+            }
+            val r2 = launch(Dispatchers.Default) {
+                lockManager.withAlarmLock("a7") { token ->
+                    lockManager.assertActiveToken(token, "a7")
+                    if (activeShared.incrementAndGet() >= 2) bothSharedActive.complete(Unit)
+                    bothSharedActive.await()
+                    releaseShared.complete(Unit)
+                    activeShared.decrementAndGet()
+                }
+            }
+            r1.join()
+            r2.join()
+        }
+
+        // Combined global lock-order stress test:
+        //   AccountTransitionBarrier.withCleanAccountFenceSuspend -> lockManager.withSharedCleanupLock
+        //   racing concurrent AccountTransitionBarrier.ensureReadyForAccount / CLEAR_ROOM_DB
+        //   -> lockManager.withExclusiveCleanupLock
+        val store = object : BarrierStateStore {
+            @Volatile override var isCleanupInProgress: Boolean = false
+            @Volatile override var lastActiveUserId: String? = "user-a"
+            @Volatile override var failedStageName: String? = null
+            override fun commitState(
+                cleanupInProgress: Boolean,
+                lastActiveUserId: String?,
+                failedStageName: String?,
+            ): Boolean {
+                isCleanupInProgress = cleanupInProgress
+                this.lastActiveUserId = lastActiveUserId
+                this.failedStageName = failedStageName
+                return true
+            }
+        }
+        val writesAfterCleanup = AtomicInteger(0)
+        val cleanupCompleted = java.util.concurrent.atomic.AtomicBoolean(false)
+        val barrier = AccountTransitionBarrier(
+            stateStore = store,
+            stageRunners = AccountCleanupStage.entries.associateWith { stage ->
+                {
+                    if (stage == AccountCleanupStage.CLEAR_ROOM_DB) {
+                        lockManager.withExclusiveCleanupLock {
+                            activeExclusive.incrementAndGet()
+                            if (activeShared.get() > 0) overlapViolations.incrementAndGet()
+                            delay(5)
+                            cleanupCompleted.set(true)
+                            if (activeShared.get() > 0) overlapViolations.incrementAndGet()
+                            activeExclusive.decrementAndGet()
+                        }
+                    }
+                }
+            },
+        )
+        val initialGen = barrier.currentTransitionGeneration()
+
+        withTimeout(5_000L) {
+            val jobs = mutableListOf<Job>()
+            repeat(8) {
+                jobs += launch(Dispatchers.Default) {
+                    repeat(10) {
+                        barrier.withCleanAccountFenceSuspend("user-a", initialGen) {
+                            lockManager.withSharedCleanupLock {
+                                activeShared.incrementAndGet()
+                                if (activeExclusive.get() > 0) overlapViolations.incrementAndGet()
+                                if (cleanupCompleted.get()) writesAfterCleanup.incrementAndGet()
+                                delay(2)
+                                if (activeExclusive.get() > 0) overlapViolations.incrementAndGet()
+                                activeShared.decrementAndGet()
+                            }
+                        }
+                    }
+                }
+            }
+            val switchJob = launch(Dispatchers.Default) {
+                delay(4)
+                val res = barrier.ensureReadyForAccount("user-b")
+                assertEquals(BarrierResult.Clean, res)
+            }
+            jobs.joinAll()
+            switchJob.join()
+        }
+
+        assertEquals(0, overlapViolations.get())
+        assertEquals(0, writesAfterCleanup.get())
+        assertEquals("user-b", store.lastActiveUserId)
     }
 }

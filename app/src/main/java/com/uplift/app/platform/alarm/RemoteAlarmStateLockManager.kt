@@ -143,6 +143,18 @@ class RemoteAlarmStateLockManager @Inject constructor() {
         }
     }
 
+    /**
+     * Acquires the shared reader side of [cleanupGate] without taking any per-alarm mutex.
+     * Used by non-alarm-specific Room persistence (e.g., sender remote-alarm cache commits)
+     * that must be mutually exclusive with [withExclusiveCleanupLock] during `CLEAR_ROOM_DB`.
+     *
+     * Global lock order invariant:
+     * `AccountTransitionBarrier.cleanupPersistenceLock` -> [withSharedCleanupLock] -> Room.
+     * NEVER perform network I/O inside [block].
+     */
+    suspend fun <T> withSharedCleanupLock(block: suspend () -> T): T =
+        cleanupGate.withSharedLock(block)
+
     suspend fun <T> withExclusiveCleanupLock(block: suspend () -> T): T =
         cleanupGate.withExclusiveLock(block)
 

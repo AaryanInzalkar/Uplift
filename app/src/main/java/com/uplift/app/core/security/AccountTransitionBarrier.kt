@@ -102,6 +102,41 @@ class AccountTransitionBarrier(
         }
     }
 
+    /**
+     * Suspending counterpart to [withCleanAccountFence] for atomic Room persistence.
+     *
+     * Global lock order invariant:
+     * `cleanupPersistenceLock` -> `RemoteAlarmStateLockManager.cleanupGate` (shared) -> Room.
+     * NEVER perform network I/O inside [block].
+     *
+     * When [requireExactActiveUser] is `true` (default), `lastActiveUserId` MUST be non-null
+     * and match [expectedUserId] case-insensitively. Returns `null` without invoking [block]
+     * if cleanup is pending, a logout transition is in flight, [expectedGeneration] is stale,
+     * or the active account does not match.
+     */
+    suspend fun <T> withCleanAccountFenceSuspend(
+        expectedUserId: String,
+        expectedGeneration: Long,
+        requireExactActiveUser: Boolean = true,
+        block: suspend () -> T,
+    ): T? {
+        val normalized = expectedUserId.trim()
+        if (normalized.isEmpty()) return null
+        return cleanupPersistenceLock.withLock {
+            if (pendingLogoutTransitions.get() > 0) return@withLock null
+            if (stateStore.isCleanupInProgress) return@withLock null
+            if (transitionGeneration.get() != expectedGeneration) return@withLock null
+            val lastActive = stateStore.lastActiveUserId?.trim()
+            val ownerValid = if (requireExactActiveUser) {
+                lastActive != null && lastActive.equals(normalized, ignoreCase = true)
+            } else {
+                lastActive == null || lastActive.equals(normalized, ignoreCase = true)
+            }
+            if (!ownerValid) return@withLock null
+            block()
+        }
+    }
+
     fun failedStage(): AccountCleanupStage? =
         stateStore.failedStageName?.let { name ->
             runCatching { AccountCleanupStage.valueOf(name) }.getOrNull()

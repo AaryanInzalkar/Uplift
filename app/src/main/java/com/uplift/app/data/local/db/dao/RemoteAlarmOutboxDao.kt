@@ -75,4 +75,61 @@ interface RemoteAlarmOutboxDao {
 
     @Query("SELECT COUNT(*) FROM remote_alarm_outbox")
     suspend fun countAll(): Int
+
+    @Query(
+        """
+        UPDATE remote_alarm_outbox
+        SET status = 'PENDING',
+            updated_at_epoch_ms = :nowEpochMs
+        WHERE owner_user_id = :ownerUserId
+          AND status = 'IN_FLIGHT'
+        """,
+    )
+    suspend fun resetAllInFlightToPending(
+        ownerUserId: String,
+        nowEpochMs: Long,
+    ): Int
+
+    @Query(
+        """
+        DELETE FROM remote_alarm_outbox
+        WHERE alarm_id = :alarmId
+          AND action_type IN (:actionTypes)
+        """,
+    )
+    suspend fun deleteByAlarmIdAndActions(
+        alarmId: String,
+        actionTypes: List<String>,
+    ): Int
+
+    @Query(
+        """
+        SELECT MIN(next_attempt_at_epoch_ms) FROM remote_alarm_outbox
+        WHERE owner_user_id = :ownerUserId
+          AND status = 'PENDING'
+        """,
+    )
+    suspend fun getNextPendingAttemptEpochMs(ownerUserId: String): Long?
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM remote_alarm_outbox
+        WHERE owner_user_id = :ownerUserId
+          AND status = 'PENDING'
+        """,
+    )
+    suspend fun countPendingForUser(ownerUserId: String): Int
+
+    @Query(
+        """
+        DELETE FROM remote_alarm_outbox
+        WHERE alarm_id = :alarmId
+          AND status = 'TERMINAL_FAILED'
+          AND action_type IN (:actionTypes)
+        """,
+    )
+    suspend fun deleteTerminalFailedByAlarmIdAndActions(
+        alarmId: String,
+        actionTypes: List<String>,
+    ): Int
 }

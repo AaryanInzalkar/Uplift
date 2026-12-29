@@ -9,14 +9,17 @@ import com.uplift.app.data.local.db.dao.CachedProfileDao
 import com.uplift.app.data.local.db.dao.FcmDeliveryDedupDao
 import com.uplift.app.data.local.db.dao.LocalAlarmDao
 import com.uplift.app.data.local.db.dao.RemoteAlarmOutboxDao
+import com.uplift.app.data.local.db.dao.SenderRemoteAlarmDao
 import com.uplift.app.data.local.db.entity.AlarmInstanceEntity
 import com.uplift.app.data.local.db.entity.CachedCircleActivityEntity
 import com.uplift.app.data.local.db.entity.CachedCircleEntity
 import com.uplift.app.data.local.db.entity.CachedCircleMemberEntity
 import com.uplift.app.data.local.db.entity.CachedProfileEntity
+import com.uplift.app.data.local.db.entity.CachedSentRemoteAlarmEntity
 import com.uplift.app.data.local.db.entity.FcmDeliveryDedupEntity
 import com.uplift.app.data.local.db.entity.LocalAlarmEntity
 import com.uplift.app.data.local.db.entity.RemoteAlarmOutboxEntity
+import com.uplift.app.data.local.db.entity.SenderRefreshStateEntity
 
 /**
  * Primary local Room database for Uplift.
@@ -25,6 +28,7 @@ import com.uplift.app.data.local.db.entity.RemoteAlarmOutboxEntity
  * - v3: Stage 4 [CachedCircleEntity], [CachedCircleMemberEntity], [CachedCircleActivityEntity]
  * - v4: Stage 5 [LocalAlarmEntity], [AlarmInstanceEntity]
  * - v5: Stage 6 remote alarm metadata, WAL `trigger_evidence`, `server_sync_state`, [RemoteAlarmOutboxEntity], [FcmDeliveryDedupEntity]
+ * - v6: Stage 6 sender-side durable refresh state ([SenderRefreshStateEntity]) and dedicated sent-alarm cache ([CachedSentRemoteAlarmEntity])
  */
 @Database(
     entities = [
@@ -37,8 +41,10 @@ import com.uplift.app.data.local.db.entity.RemoteAlarmOutboxEntity
         AlarmInstanceEntity::class,
         RemoteAlarmOutboxEntity::class,
         FcmDeliveryDedupEntity::class,
+        SenderRefreshStateEntity::class,
+        CachedSentRemoteAlarmEntity::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = true,
 )
 abstract class UpliftDatabase : RoomDatabase() {
@@ -49,6 +55,7 @@ abstract class UpliftDatabase : RoomDatabase() {
     abstract fun localAlarmDao(): LocalAlarmDao
     abstract fun remoteAlarmOutboxDao(): RemoteAlarmOutboxDao
     abstract fun fcmDeliveryDedupDao(): FcmDeliveryDedupDao
+    abstract fun senderRemoteAlarmDao(): SenderRemoteAlarmDao
 
     companion object {
         const val DATABASE_NAME = "uplift.db"
@@ -280,6 +287,65 @@ abstract class UpliftDatabase : RoomDatabase() {
                 )
                 db.execSQL(
                     "CREATE INDEX IF NOT EXISTS `index_fcm_delivery_dedup_alarm_id` ON `fcm_delivery_dedup` (`alarm_id`)",
+                )
+            }
+        }
+
+        val MIGRATION_5_6: Migration = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `sender_refresh_state` (
+                        `owner_user_id` TEXT NOT NULL,
+                        `generation_epoch` INTEGER NOT NULL DEFAULT 0,
+                        `requested_generation` INTEGER NOT NULL DEFAULT 0,
+                        `completed_generation` INTEGER NOT NULL DEFAULT 0,
+                        `last_base_xmin` TEXT,
+                        `last_p1_end_xmax` TEXT,
+                        `last_window_upper_xid` TEXT,
+                        `last_completed_at_epoch_ms` INTEGER,
+                        `updated_at_epoch_ms` INTEGER NOT NULL,
+                        PRIMARY KEY(`owner_user_id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `cached_sent_remote_alarms` (
+                        `owner_user_id` TEXT NOT NULL,
+                        `alarm_id` TEXT NOT NULL,
+                        `recipient_user_id` TEXT NOT NULL,
+                        `circle_id` TEXT,
+                        `scheduled_at_iso` TEXT NOT NULL,
+                        `scheduled_at_epoch_ms` INTEGER NOT NULL,
+                        `timezone_id` TEXT NOT NULL,
+                        `label` TEXT,
+                        `confirmation_method` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `state_version` INTEGER NOT NULL,
+                        `request_expires_at_iso` TEXT,
+                        `device_scheduled_at_iso` TEXT,
+                        `follow_up_enabled` INTEGER NOT NULL,
+                        `follow_up_delay_minutes` INTEGER,
+                        `triggered_at_iso` TEXT,
+                        `stopped_at_iso` TEXT,
+                        `confirmed_at_iso` TEXT,
+                        `cancellation_requested_at_iso` TEXT,
+                        `cancelled_at_iso` TEXT,
+                        `created_at_iso` TEXT NOT NULL,
+                        `created_at_epoch_ms` INTEGER NOT NULL,
+                        `updated_at_iso` TEXT NOT NULL,
+                        `last_change_xid` TEXT NOT NULL,
+                        `synced_at_epoch_ms` INTEGER NOT NULL,
+                        PRIMARY KEY(`owner_user_id`, `alarm_id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_cached_sent_remote_alarms_owner_user_id_created_at_epoch_ms_alarm_id` ON `cached_sent_remote_alarms` (`owner_user_id`, `created_at_epoch_ms`, `alarm_id`)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_cached_sent_remote_alarms_owner_user_id_status_scheduled_at_epoch_ms` ON `cached_sent_remote_alarms` (`owner_user_id`, `status`, `scheduled_at_epoch_ms`)",
                 )
             }
         }
