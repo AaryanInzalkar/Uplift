@@ -10,9 +10,11 @@ import com.uplift.app.domain.model.UserProfile
 import com.uplift.app.domain.repository.AuthRepository
 import com.uplift.app.domain.repository.DeviceRepository
 import com.uplift.app.domain.repository.ProfileRepository
+import com.uplift.app.platform.alarm.remote.SenderAlarmForegroundRefreshTrigger
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -35,6 +37,7 @@ class AuthBootstrapViewModelTest {
         override var isCleanupInProgress: Boolean = false,
         override var lastActiveUserId: String? = null,
         override var failedStageName: String? = null,
+        private val onCommit: ((Boolean, String?) -> Unit)? = null,
     ) : BarrierStateStore {
         override fun commitState(
             cleanupInProgress: Boolean,
@@ -44,6 +47,7 @@ class AuthBootstrapViewModelTest {
             isCleanupInProgress = cleanupInProgress
             this.lastActiveUserId = lastActiveUserId
             this.failedStageName = failedStageName
+            onCommit?.invoke(cleanupInProgress, lastActiveUserId)
             return true
         }
     }
@@ -67,15 +71,18 @@ class AuthBootstrapViewModelTest {
                 { throw IllegalStateException("disk error") }
             },
         )
+        val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
         val vm = AuthBootstrapViewModel(
             authRepository = mockk(relaxed = true),
             profileRepository = mockk(relaxed = true),
             deviceRepository = mockk(relaxed = true),
             accountTransitionBarrier = barrier,
+            senderAlarmForegroundRefreshTrigger = trigger,
         )
 
         advanceUntilIdle()
         assertEquals(BootstrapState.BlockedByCleanup, vm.state.value)
+        verify(exactly = 0) { trigger.triggerAsync() }
     }
 
     @Test
@@ -88,15 +95,18 @@ class AuthBootstrapViewModelTest {
         every { authRepo.isConfigured } returns true
         coEvery { authRepo.restoreSession() } returns AppResult.Success(null)
 
+        val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
         val vm = AuthBootstrapViewModel(
             authRepository = authRepo,
             profileRepository = mockk(relaxed = true),
             deviceRepository = mockk(relaxed = true),
             accountTransitionBarrier = barrier,
+            senderAlarmForegroundRefreshTrigger = trigger,
         )
 
         advanceUntilIdle()
         assertEquals(BootstrapState.GoToWelcome, vm.state.value)
+        verify(exactly = 0) { trigger.triggerAsync() }
     }
 
     @Test
@@ -117,15 +127,18 @@ class AuthBootstrapViewModelTest {
             ),
         )
 
+        val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
         val vm = AuthBootstrapViewModel(
             authRepository = authRepo,
             profileRepository = profileRepo,
             deviceRepository = mockk(relaxed = true),
             accountTransitionBarrier = barrier,
+            senderAlarmForegroundRefreshTrigger = trigger,
         )
 
         advanceUntilIdle()
         assertEquals(BootstrapState.GoToProfileSetup, vm.state.value)
+        verify(exactly = 1) { trigger.triggerAsync() }
     }
 
     @Test
@@ -137,11 +150,13 @@ class AuthBootstrapViewModelTest {
         val authRepo = mockk<AuthRepository>()
         every { authRepo.isConfigured } returns false
 
+        val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
         val vm = AuthBootstrapViewModel(
             authRepository = authRepo,
             profileRepository = mockk(relaxed = true),
             deviceRepository = mockk(relaxed = true),
             accountTransitionBarrier = barrier,
+            senderAlarmForegroundRefreshTrigger = trigger,
         )
 
         advanceUntilIdle()
@@ -150,6 +165,7 @@ class AuthBootstrapViewModelTest {
             AppError.NotConfigured.toUserMessage(),
             (vm.state.value as BootstrapState.Error).message,
         )
+        verify(exactly = 0) { trigger.triggerAsync() }
     }
 
     @Test
@@ -172,8 +188,108 @@ class AuthBootstrapViewModelTest {
             ),
         )
 
-        val vm = AuthBootstrapViewModel(authRepo, profileRepo, deviceRepo, barrier)
+        val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
+        val vm = AuthBootstrapViewModel(authRepo, profileRepo, deviceRepo, barrier, trigger)
         advanceUntilIdle()
         assertEquals(BootstrapState.GoToHome, vm.state.value)
+        verify(exactly = 1) { trigger.triggerAsync() }
+    }
+
+    @Test
+    fun accountSwitchCleanupBlocked_doesNotTriggerSenderRefresh() = runTest {
+        val store = MemoryStore(isCleanupInProgress = false, lastActiveUserId = "prev-user")
+        val barrier = AccountTransitionBarrier(
+            stateStore = store,
+            stageRunners = AccountCleanupStage.entries.associateWith { stage ->
+                if (stage == AccountCleanupStage.CLEAR_ROOM_DB) {
+                    { throw IllegalStateException("room wipe failed") }
+                } else {
+                    {}
+                }
+            },
+        )
+        val authRepo = mockk<AuthRepository>()
+        every { authRepo.isConfigured } returns true
+        coEvery { authRepo.restoreSession() } returns AppResult.Success("u1")
+        val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
+
+        val vm = AuthBootstrapViewModel(
+            authRepository = authRepo,
+            profileRepository = mockk(relaxed = true),
+            deviceRepository = mockk(relaxed = true),
+            accountTransitionBarrier = barrier,
+            senderAlarmForegroundRefreshTrigger = trigger,
+        )
+
+        advanceUntilIdle()
+        assertEquals(BootstrapState.BlockedByCleanup, vm.state.value)
+        verify(exactly = 0) { trigger.triggerAsync() }
+    }
+
+    @Test
+    fun restoreSessionFailure_doesNotTriggerSenderRefresh() = runTest {
+        val barrier = AccountTransitionBarrier(
+            stateStore = MemoryStore(),
+            stageRunners = AccountCleanupStage.entries.associateWith { {} },
+        )
+        val authRepo = mockk<AuthRepository>()
+        every { authRepo.isConfigured } returns true
+        coEvery { authRepo.restoreSession() } returns AppResult.Failure(AppError.NetworkUnavailable)
+        val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
+
+        val vm = AuthBootstrapViewModel(
+            authRepository = authRepo,
+            profileRepository = mockk(relaxed = true),
+            deviceRepository = mockk(relaxed = true),
+            accountTransitionBarrier = barrier,
+            senderAlarmForegroundRefreshTrigger = trigger,
+        )
+
+        advanceUntilIdle()
+        assertTrue(vm.state.value is BootstrapState.Error)
+        verify(exactly = 0) { trigger.triggerAsync() }
+    }
+
+    @Test
+    fun senderRefresh_triggersOnlyAfterEnsureReadyForAccountCommits() = runTest {
+        val events = mutableListOf<String>()
+        val store = MemoryStore(
+            onCommit = { cleanupInProgress, lastActive ->
+                if (!cleanupInProgress && lastActive == "u1") {
+                    events += "barrier_ready"
+                }
+            },
+        )
+        val barrier = AccountTransitionBarrier(
+            stateStore = store,
+            stageRunners = AccountCleanupStage.entries.associateWith { {} },
+        )
+        val authRepo = mockk<AuthRepository>()
+        val profileRepo = mockk<ProfileRepository>()
+        every { authRepo.isConfigured } returns true
+        coEvery { authRepo.restoreSession() } returns AppResult.Success("u1")
+        coEvery { profileRepo.fetchProfile("u1") } returns AppResult.Success(
+            UserProfile(
+                id = "u1",
+                username = "alice",
+                displayName = "Alice",
+                onboardingCompletedAt = "2026-12-22T00:00:00Z",
+            ),
+        )
+        val trigger = mockk<SenderAlarmForegroundRefreshTrigger> {
+            every { triggerAsync() } answers { events += "trigger_async" }
+        }
+
+        val vm = AuthBootstrapViewModel(
+            authRepository = authRepo,
+            profileRepository = profileRepo,
+            deviceRepository = mockk(relaxed = true),
+            accountTransitionBarrier = barrier,
+            senderAlarmForegroundRefreshTrigger = trigger,
+        )
+
+        advanceUntilIdle()
+        assertEquals(BootstrapState.GoToHome, vm.state.value)
+        assertEquals(listOf("barrier_ready", "trigger_async"), events)
     }
 }
