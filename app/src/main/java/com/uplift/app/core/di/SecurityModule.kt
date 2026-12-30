@@ -9,12 +9,14 @@ import coil3.annotation.ExperimentalCoilApi
 import com.uplift.app.core.network.SupabaseClientProvider
 import com.uplift.app.core.notifications.BoundedLocalFcmCallbackExecutor
 import com.uplift.app.core.notifications.ConditionalFirebaseTokenProvider
+import com.uplift.app.core.notifications.DeviceTokenRotationScheduler
 import com.uplift.app.core.notifications.FcmCallbackExecutor
 import com.uplift.app.core.notifications.FcmDataIngressPort
 import com.uplift.app.core.notifications.FcmTokenProvider
 import com.uplift.app.core.notifications.FcmTokenRotationPort
-import com.uplift.app.core.notifications.NoOpFcmTokenRotationPort
 import com.uplift.app.core.notifications.Stage6FcmDataIngressPort
+import com.uplift.app.core.notifications.Stage6FcmTokenRotationPort
+import com.uplift.app.core.notifications.WorkManagerDeviceTokenRotationScheduler
 import com.uplift.app.core.security.AccountCleanupStage
 import com.uplift.app.core.security.AccountTransitionBarrier
 import com.uplift.app.core.security.BarrierStateStore
@@ -64,8 +66,14 @@ abstract class SecurityBindingsModule {
     @Binds
     @Singleton
     abstract fun bindFcmTokenRotationPort(
-        impl: NoOpFcmTokenRotationPort,
+        impl: Stage6FcmTokenRotationPort,
     ): FcmTokenRotationPort
+
+    @Binds
+    @Singleton
+    abstract fun bindDeviceTokenRotationScheduler(
+        impl: WorkManagerDeviceTokenRotationScheduler,
+    ): DeviceTokenRotationScheduler
 
     @Binds
     @Singleton
@@ -95,6 +103,7 @@ object SecurityModule {
         circleRepositoryProvider: Provider<CircleRepository>,
         alarmCleanupHookProvider: Provider<AlarmAccountCleanupHook>,
         accountWorkCleanupHookProvider: Provider<AccountWorkCleanupHook>,
+        deviceTokenRotationSchedulerProvider: Provider<DeviceTokenRotationScheduler>,
         remoteAlarmStateLockManager: RemoteAlarmStateLockManager,
         deviceIdentityStore: DeviceIdentityStore,
         database: UpliftDatabase,
@@ -119,10 +128,12 @@ object SecurityModule {
                 // Cancel AlarmManager PendingIntents, active ringing, and alarm notifications
                 // BEFORE wiping Room so no previous-account alarms survive logout/account switch.
                 alarmCleanupHookProvider.get().cancelAllAlarmsAndRinging()
-                // Best-effort bounded cancellation of sender refresh WorkManager work strictly
-                // outside withExclusiveCleanupLock and before CLEAR_ROOM_DB.
+                // Best-effort bounded cancellation of sender refresh and token-rotation
+                // WorkManager work strictly outside withExclusiveCleanupLock and before CLEAR_ROOM_DB.
                 accountWorkCleanupHookProvider.get()
                     .cancelSenderRefreshWorkBestEffort(barrierStateStore.lastActiveUserId)
+                deviceTokenRotationSchedulerProvider.get()
+                    .cancelTokenRotationWorkBestEffort(barrierStateStore.lastActiveUserId)
             },
             AccountCleanupStage.CLEAR_ROOM_DB to {
                 withContext(Dispatchers.IO) {
