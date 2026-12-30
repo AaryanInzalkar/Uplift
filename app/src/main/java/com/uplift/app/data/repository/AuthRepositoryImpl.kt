@@ -9,21 +9,34 @@ import com.uplift.app.domain.model.AppResult
 import com.uplift.app.domain.model.SignUpOutcome
 import com.uplift.app.domain.repository.AuthRepository
 import com.uplift.app.domain.validation.AuthValidators
+import io.github.jan.supabase.SupabaseClient
 import io.github.jan.supabase.auth.OtpType
 import io.github.jan.supabase.auth.SignOutScope
 import io.github.jan.supabase.auth.auth
 import io.github.jan.supabase.auth.providers.builtin.Email
 import io.github.jan.supabase.auth.status.SessionStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
-class AuthRepositoryImpl @Inject constructor(
+class AuthRepositoryImpl internal constructor(
     private val clientProvider: SupabaseClientProvider,
     private val appConfig: AppConfig,
+    private val signOutInvoker: suspend (SupabaseClient, SignOutScope) -> Unit,
 ) : AuthRepository {
+
+    @Inject
+    constructor(
+        clientProvider: SupabaseClientProvider,
+        appConfig: AppConfig,
+    ) : this(
+        clientProvider = clientProvider,
+        appConfig = appConfig,
+        signOutInvoker = { client, scope -> client.auth.signOut(scope) },
+    )
 
     override val isConfigured: Boolean
         get() = clientProvider.isConfigured
@@ -156,10 +169,12 @@ class AuthRepositoryImpl @Inject constructor(
 
     override suspend fun signOutBestEffort() {
         val client = clientProvider.clientOrNull() ?: return
-        runCatching {
-            client.auth.signOut(SignOutScope.GLOBAL)
-        }.onFailure {
-            runCatching { client.auth.signOut(SignOutScope.LOCAL) }
+        try {
+            signOutInvoker(client, SignOutScope.LOCAL)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // Best-effort local sign-out must never block account cleanup.
         }
     }
 }

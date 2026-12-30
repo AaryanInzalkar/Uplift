@@ -97,7 +97,7 @@ class AccountTransitionBarrier(
             if (stateStore.isCleanupInProgress) return@withLock null
             if (transitionGeneration.get() != expectedGeneration) return@withLock null
             val lastActive = stateStore.lastActiveUserId?.trim()
-            if (lastActive != null && lastActive != normalized) return@withLock null
+            if (lastActive != null && !lastActive.equals(normalized, ignoreCase = true)) return@withLock null
             block()
         }
     }

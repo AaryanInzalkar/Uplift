@@ -140,4 +140,101 @@ class DeviceIdentityStoreTest {
             fieldNames.toSet(),
         )
     }
+
+    @Test
+    fun markRevoked_atomicallyClearsActiveIdentityAndPendingRotation_andPreservesRevokedDeviceId() {
+        val prefs = InMemorySharedPreferences()
+        val store = SharedPrefsDeviceIdentityStore(prefs)
+        val identity = StoredDeviceIdentity(
+            deviceId = "dev-revoked-1",
+            ownerUserId = "user-1",
+            isPrimaryAlarmDevice = true,
+            lastSyncedNotificationsEnabled = true,
+            lastSyncedExactAlarmAvailable = true,
+            lastSyncedAppVersion = "1.0.0",
+            lastSyncedOsVersion = "16",
+            lastRegisteredAtEpochMs = 1_000L,
+        )
+        assertTrue(store.saveIdentity(identity))
+        assertTrue(store.markPendingPushRotation("user-1", 1_500L))
+        assertTrue(store.hasPendingPushRotationForUser("user-1"))
+
+        assertFalse(store.markRevoked(" ", "dev-revoked-1", 2_000L))
+        assertFalse(store.markRevoked("user-1", " ", 2_000L))
+
+        assertTrue(store.markRevoked("user-1", "dev-revoked-1", 2_000L))
+        assertNull(store.getIdentity())
+        assertNull(store.getForUser("user-1"))
+        assertFalse(store.hasPendingPushRotationForUser("user-1"))
+        assertEquals(
+            StoredRevokedDeviceState("user-1", "dev-revoked-1", 2_000L),
+            store.getRevokedStateForUser("user-1"),
+        )
+        assertNull(store.getRevokedStateForUser("user-2"))
+
+        // Zero token/hash/fcm keys stored in preferences.
+        assertTrue(prefs.all.keys.none { k -> "token" in k.lowercase() || "hash" in k.lowercase() || "fcm" in k.lowercase() })
+
+        // Saving a fresh identity atomically clears revoked state.
+        assertTrue(store.saveIdentity(identity.copy(deviceId = "dev-2")))
+        assertNull(store.getRevokedStateForUser("user-1"))
+        assertEquals("dev-2", store.getForUser("user-1")?.deviceId)
+    }
+
+    @Test
+    fun pendingPushRotation_isOwnerIsolated_clearedOnSaveAndClear_andStoresNoTokens() {
+        val prefs = InMemorySharedPreferences()
+        val store = SharedPrefsDeviceIdentityStore(prefs)
+        assertFalse(store.markPendingPushRotation("  ", 100L))
+        assertTrue(store.markPendingPushRotation("user-a", 100L))
+        assertTrue(store.hasPendingPushRotationForUser("user-a"))
+        assertTrue(store.hasPendingPushRotationForUser(" user-a "))
+        assertFalse(store.hasPendingPushRotationForUser("user-b"))
+
+        // Clearing for a different user must not erase user-a's flag.
+        assertTrue(store.clearPendingPushRotation("user-b"))
+        assertTrue(store.hasPendingPushRotationForUser("user-a"))
+
+        // Zero token/hash/fcm keys stored in preferences.
+        assertTrue(prefs.all.keys.none { k -> "token" in k.lowercase() || "hash" in k.lowercase() || "fcm" in k.lowercase() })
+
+        assertTrue(store.clearPendingPushRotation("user-a"))
+        assertFalse(store.hasPendingPushRotationForUser("user-a"))
+
+        assertTrue(store.markPendingPushRotation("user-a", 200L))
+        assertTrue(store.clear())
+        assertFalse(store.hasPendingPushRotationForUser("user-a"))
+        assertNull(store.getRevokedStateForUser("user-a"))
+    }
+
+    @Test
+    fun mixedCaseUuidOwnerAndDeviceLookups_matchSameAccountAndRejectOtherAccount() {
+        val prefs = InMemorySharedPreferences()
+        val store = SharedPrefsDeviceIdentityStore(prefs)
+        val lowerUser = "11111111-1111-4111-8111-111111111111"
+        val upperUser = "11111111-1111-4111-8111-111111111111".uppercase()
+        val otherUser = "22222222-2222-4222-8222-222222222222"
+        val lowerDev = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        val upperDev = lowerDev.uppercase()
+
+        assertTrue(store.saveIdentity(StoredDeviceIdentity(lowerDev, lowerUser, isPrimaryAlarmDevice = true)))
+        assertEquals(lowerDev, store.getForUser(upperUser)?.deviceId)
+        assertNull(store.getForUser(otherUser))
+
+        assertTrue(store.updatePrimaryStatus(upperUser, upperDev, isPrimary = false))
+        assertEquals(false, store.getForUser(lowerUser)?.isPrimaryAlarmDevice)
+        assertFalse(store.updatePrimaryStatus(otherUser, upperDev, isPrimary = true))
+
+        assertTrue(store.markPendingPushRotation(lowerUser, 500L))
+        assertTrue(store.hasPendingPushRotationForUser(upperUser))
+        assertFalse(store.hasPendingPushRotationForUser(otherUser))
+        assertTrue(store.clearPendingPushRotation(otherUser))
+        assertTrue(store.hasPendingPushRotationForUser(lowerUser))
+        assertTrue(store.clearPendingPushRotation(upperUser))
+        assertFalse(store.hasPendingPushRotationForUser(lowerUser))
+
+        assertTrue(store.markRevoked(lowerUser, lowerDev, 900L))
+        assertEquals(lowerDev, store.getRevokedStateForUser(upperUser)?.revokedDeviceId)
+        assertNull(store.getRevokedStateForUser(otherUser))
+    }
 }

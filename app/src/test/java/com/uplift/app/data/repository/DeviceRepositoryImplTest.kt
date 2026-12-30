@@ -1,6 +1,7 @@
 package com.uplift.app.data.repository
 
 import android.content.SharedPreferences
+import com.uplift.app.core.config.AppConfig
 import com.uplift.app.core.network.SupabaseClientProvider
 import com.uplift.app.core.notifications.DeviceEnvironment
 import com.uplift.app.core.notifications.DeviceEnvironmentProvider
@@ -17,7 +18,10 @@ import com.uplift.app.domain.model.AppError
 import com.uplift.app.domain.model.AppResult
 import com.uplift.app.domain.repository.AuthRepository
 import com.uplift.app.domain.repository.DeviceRegistrationReason
+import com.uplift.app.domain.repository.DeviceSessionStatus
 import com.uplift.app.platform.alarm.AlarmPermissionChecker
+import io.github.jan.supabase.SupabaseClient
+import io.github.jan.supabase.auth.SignOutScope
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
@@ -183,6 +187,10 @@ class DeviceRepositoryImplTest {
         assertNotNull(stored)
         assertEquals(device1, stored?.deviceId)
         assertEquals(true, stored?.isPrimaryAlarmDevice)
+        assertEquals(
+            DeviceSessionStatus.Active(userA, device1, isPrimaryAlarmDevice = true),
+            h.repo.deviceSessionStatus.value,
+        )
         assertEquals(true, stored?.lastSyncedNotificationsEnabled)
         assertEquals(true, stored?.lastSyncedExactAlarmAvailable)
         assertEquals("0.1.0", stored?.lastSyncedAppVersion)
@@ -221,7 +229,7 @@ class DeviceRepositoryImplTest {
     }
 
     @Test
-    fun tokenRotation_alwaysRegistersAndPersistsNonPrimaryServerResponseHonestly() = runTest {
+    fun tokenRotation_rotatesExistingDeviceInPlaceAndPersistsNonPrimaryServerResponseHonestly() = runTest {
         val callCount = AtomicInteger(0)
         val h = TestHarness(
             scope = this,
@@ -231,7 +239,7 @@ class DeviceRepositoryImplTest {
                 val body = if (n == 1) {
                     """{"device_id":"$device1","is_primary_alarm_device":true,"updated_at":"$ts"}"""
                 } else {
-                    """{"device_id":"$device2","is_primary_alarm_device":false,"updated_at":"$ts"}"""
+                    """{"device_id":"$device1","is_primary_alarm_device":false,"updated_at":"$ts"}"""
                 }
                 AppResult.Success(EdgeFunctionHttpResponse(200, body))
             },
@@ -239,14 +247,319 @@ class DeviceRepositoryImplTest {
 
         val initial = h.repo.ensureDeviceRegistered(DeviceRegistrationReason.COLD_START)
         assertTrue(initial is AppResult.Success && initial.data.isPrimaryAlarmDevice)
+        assertEquals(
+            DeviceSessionStatus.Active(userA, device1, isPrimaryAlarmDevice = true),
+            h.repo.deviceSessionStatus.value,
+        )
 
         val rotated = h.repo.onFcmTokenRotated("mock_fcm_token_2")
         assertTrue(rotated is AppResult.Success)
         assertEquals(2, h.transport.calls.size)
-        assertEquals("mock_fcm_token_2", h.transport.lastCall().bodyAsJsonObject()["fcm_token"]?.jsonPrimitive?.content)
+        val rotateJson = h.transport.lastCall().bodyAsJsonObject()
+        assertEquals("rotate_token", rotateJson["action"]?.jsonPrimitive?.content)
+        assertEquals(device1, rotateJson["device_id"]?.jsonPrimitive?.content)
+        assertEquals("mock_fcm_token_2", rotateJson["fcm_token"]?.jsonPrimitive?.content)
+        assertFalse(rotateJson.containsKey("platform"))
+        assertFalse(rotateJson.containsKey("is_primary_alarm_device"))
         val saved = h.store.getForUser(userA)
-        assertEquals(device2, saved?.deviceId)
+        assertEquals(device1, saved?.deviceId)
         assertEquals(false, saved?.isPrimaryAlarmDevice)
+        assertEquals(
+            DeviceSessionStatus.Active(userA, device1, isPrimaryAlarmDevice = false),
+            h.repo.deviceSessionStatus.value,
+        )
+    }
+
+    @Test
+    fun tokenRotation_fallsBackToRegisterOnlyWhenNoDeviceIdentityExists() = runTest {
+        val h = TestHarness(scope = this, currentUser = userA)
+        assertNull(h.store.getForUser(userA))
+        assertTrue(h.store.markPendingPushRotation(userA, 1_000L))
+
+        val res = h.repo.syncPendingTokenRotation(userA)
+        assertTrue(res is AppResult.Success)
+        assertEquals(1, h.transport.calls.size)
+        val reqJson = h.transport.lastCall().bodyAsJsonObject()
+        assertEquals("register", reqJson["action"]?.jsonPrimitive?.content)
+        assertEquals("mock_fcm_token_1", reqJson["fcm_token"]?.jsonPrimitive?.content)
+        assertFalse(h.store.hasPendingPushRotationForUser(userA))
+        assertEquals(
+            DeviceSessionStatus.Active(userA, device1, isPrimaryAlarmDevice = true),
+            h.repo.deviceSessionStatus.value,
+        )
+    }
+
+    @Test
+    fun tokenRotation_sessionBindingRequired_doesNotFallbackToRegisterAndPreservesIdentity() = runTest {
+        val rotateCalls = AtomicInteger(0)
+        val registerCalls = AtomicInteger(0)
+        val h = TestHarness(
+            scope = this,
+            currentUser = userA,
+            handler = { _, body ->
+                when {
+                    body.contains("\"rotate_token\"") -> {
+                        rotateCalls.incrementAndGet()
+                        AppResult.Failure(AppError.DeviceSessionBindingRequired)
+                    }
+                    body.contains("\"register\"") -> {
+                        registerCalls.incrementAndGet()
+                        AppResult.Success(
+                            EdgeFunctionHttpResponse(
+                                200,
+                                """{"device_id":"$device1","is_primary_alarm_device":true,"updated_at":"$ts"}""",
+                            ),
+                        )
+                    }
+                    else -> AppResult.Failure(AppError.Unknown())
+                }
+            },
+        )
+
+        h.repo.ensureDeviceRegistered(DeviceRegistrationReason.COLD_START)
+        assertEquals(1, registerCalls.get())
+
+        val r1 = h.repo.onFcmTokenRotated("rotated-tok")
+        assertEquals(AppResult.Failure(AppError.DeviceSessionBindingRequired), r1)
+        assertEquals(1, rotateCalls.get())
+        assertEquals("P1-1: must NOT call register with rotated token when deviceId exists", 1, registerCalls.get())
+        assertEquals(device1, h.store.getForUser(userA)?.deviceId)
+        assertEquals(true, h.store.getForUser(userA)?.isPrimaryAlarmDevice)
+        assertEquals(
+            DeviceSessionStatus.SessionBindingRequired(userA, device1),
+            h.repo.deviceSessionStatus.value,
+        )
+
+        // Repeated attempt also must NOT call register.
+        val r2 = h.repo.onFcmTokenRotated("rotated-tok-2")
+        assertEquals(AppResult.Failure(AppError.DeviceSessionBindingRequired), r2)
+        assertEquals(2, rotateCalls.get())
+        assertEquals(1, registerCalls.get())
+    }
+
+    @Test
+    fun syncPendingTokenRotation_rejectsOwnerMismatchWithoutCallingNetworkOrClearingOtherUserFlag() = runTest {
+        val h = TestHarness(scope = this, currentUser = userB)
+        assertTrue(h.store.markPendingPushRotation(userB, 1_000L))
+
+        val res = h.repo.syncPendingTokenRotation(userA)
+        assertEquals(AppResult.Failure(AppError.Unauthorized), res)
+        assertTrue(h.transport.calls.isEmpty())
+        assertTrue(h.store.hasPendingPushRotationForUser(userB))
+    }
+
+    @Test
+    fun tokenRotation_revokedError_preservesRevokedIdAndPreventsSubsequentRotationOrRegister() = runTest {
+        val h = TestHarness(
+            scope = this,
+            currentUser = userA,
+            handler = { _, body ->
+                if (body.contains("\"rotate_token\"")) {
+                    AppResult.Failure(AppError.DeviceRevokedOrInvalid)
+                } else {
+                    AppResult.Success(
+                        EdgeFunctionHttpResponse(
+                            200,
+                            """{"device_id":"$device1","is_primary_alarm_device":true,"updated_at":"$ts"}""",
+                        ),
+                    )
+                }
+            },
+        )
+
+        h.repo.ensureDeviceRegistered(DeviceRegistrationReason.COLD_START)
+        assertTrue(h.store.markPendingPushRotation(userA, 1_000L))
+
+        val rotated = h.repo.syncPendingTokenRotation(userA)
+        assertEquals(AppResult.Failure(AppError.DeviceRevokedOrInvalid), rotated)
+        assertNull(h.store.getForUser(userA))
+        assertEquals(device1, h.store.getRevokedStateForUser(userA)?.revokedDeviceId)
+        assertFalse(h.store.hasPendingPushRotationForUser(userA))
+        assertEquals(
+            DeviceSessionStatus.RevokedReauthRequired(userA, device1),
+            h.repo.deviceSessionStatus.value,
+        )
+
+        val callsAfterRevoke = h.transport.calls.size
+        assertEquals(
+            AppResult.Failure(AppError.DeviceRevokedOrInvalid),
+            h.repo.ensureDeviceRegistered(DeviceRegistrationReason.ON_START),
+        )
+        assertEquals(
+            AppResult.Failure(AppError.DeviceRevokedOrInvalid),
+            h.repo.ensureDeviceRegistered(DeviceRegistrationReason.RECOVERY_AFTER_REVOKED),
+        )
+        assertEquals(callsAfterRevoke, h.transport.calls.size)
+    }
+
+    @Test
+    fun attemptSingleSessionBinding_succeedsOnceAndBlocksDuplicateAttemptInSameSession() = runTest {
+        val registerCalls = AtomicInteger(0)
+        val h = TestHarness(
+            scope = this,
+            currentUser = userA,
+            handler = { _, _ ->
+                registerCalls.incrementAndGet()
+                AppResult.Success(
+                    EdgeFunctionHttpResponse(
+                        200,
+                        """{"device_id":"$device1","is_primary_alarm_device":true,"updated_at":"$ts"}""",
+                    ),
+                )
+            },
+        )
+
+        val first = h.repo.attemptSingleSessionBinding(userA, device1)
+        assertTrue(first is AppResult.Success)
+        assertEquals(1, registerCalls.get())
+        assertEquals(
+            DeviceSessionStatus.Active(userA, device1, isPrimaryAlarmDevice = true),
+            h.repo.deviceSessionStatus.value,
+        )
+
+        // Second call for the same (user, device, epoch, generation) must fail closed without network call.
+        val second = h.repo.attemptSingleSessionBinding(userA, device1)
+        assertEquals(AppResult.Failure(AppError.DeviceSessionBindingRequired), second)
+        assertEquals(1, registerCalls.get())
+    }
+
+    @Test
+    fun attemptSingleSessionBinding_transientFailureDoesNotLatch_andConcurrentCallsSerialize() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val registerCalls = AtomicInteger(0)
+        val h = TestHarness(
+            scope = this,
+            currentUser = userA,
+            handler = { _, _ ->
+                val n = registerCalls.incrementAndGet()
+                if (n == 1) {
+                    gate.await()
+                    AppResult.Failure(AppError.NetworkUnavailable)
+                } else {
+                    AppResult.Success(
+                        EdgeFunctionHttpResponse(
+                            200,
+                            """{"device_id":"$device1","is_primary_alarm_device":true,"updated_at":"$ts"}""",
+                        ),
+                    )
+                }
+            },
+        )
+
+        val d1 = async { h.repo.attemptSingleSessionBinding(userA, device1) }
+        val d2 = async { h.repo.attemptSingleSessionBinding(userA, device1) }
+        runCurrent()
+        assertEquals("Concurrent binding calls must serialize", 1, registerCalls.get())
+        gate.complete(Unit)
+
+        assertEquals(AppResult.Failure(AppError.NetworkUnavailable), d1.await())
+        // Because the first failed transiently, the latch was NOT set and d2 succeeds cleanly.
+        assertTrue(d2.await() is AppResult.Success)
+        assertEquals(2, registerCalls.get())
+        assertEquals(
+            DeviceSessionStatus.Active(userA, device1, isPrimaryAlarmDevice = true),
+            h.repo.deviceSessionStatus.value,
+        )
+
+        // Persistent failure (FreshAuthRequired) DOES latch.
+        val persistentCalls = AtomicInteger(0)
+        val hPerm = TestHarness(
+            scope = this,
+            currentUser = userA,
+            handler = { _, _ ->
+                persistentCalls.incrementAndGet()
+                AppResult.Failure(AppError.FreshAuthRequired)
+            },
+        )
+        assertEquals(AppResult.Failure(AppError.FreshAuthRequired), hPerm.repo.attemptSingleSessionBinding(userA, device1))
+        assertEquals(AppResult.Failure(AppError.DeviceSessionBindingRequired), hPerm.repo.attemptSingleSessionBinding(userA, device1))
+        assertEquals(1, persistentCalls.get())
+    }
+
+    @Test
+    fun handleDeviceRevokedOrInvalid_racesWithLogoutCleanup_cannotRestoreRevokedStateOrOverwriteStatus() = runTest {
+        val cleanupEntered = CompletableDeferred<Unit>()
+        val allowCleanupFinish = CompletableDeferred<Unit>()
+        val prefs = InMemorySharedPreferences()
+        val store = SharedPrefsDeviceIdentityStore(prefs)
+        val barrierStore = FakeBarrierStore(isCleanupInProgress = false, lastActiveUserId = userA)
+        val barrier = AccountTransitionBarrier(
+            stateStore = barrierStore,
+            stageRunners = AccountCleanupStage.entries.associateWith { stage ->
+                if (stage == AccountCleanupStage.CLEAR_USER_DATASTORE) {
+                    {
+                        cleanupEntered.complete(Unit)
+                        allowCleanupFinish.await()
+                        store.clear()
+                    }
+                } else {
+                    {}
+                }
+            },
+        )
+        var currentUser: String? = userA
+        val transport = FakeEdgeFunctionTransport {
+            AppResult.Success(
+                EdgeFunctionHttpResponse(
+                    200,
+                    """{"device_id":"$device1","is_primary_alarm_device":true,"updated_at":"$ts"}""",
+                ),
+            )
+        }
+        val repo = DeviceRepositoryImpl(
+            clientProvider = mockk { every { isConfigured } returns true },
+            authRepository = mockk { every { currentUserIdOrNull() } answers { currentUser } },
+            accountTransitionBarrier = barrier,
+            deviceRegistrationApi = DeviceRegistrationApiImpl(transport, edgeJson),
+            deviceIdentityStore = store,
+            fcmTokenProvider = object : FcmTokenProvider {
+                override suspend fun getToken() = "tok_a"
+                override suspend fun rotateToken() = "tok_a"
+            },
+            alarmPermissionChecker = mockk {
+                every { areNotificationsEnabled() } returns true
+                every { canScheduleExactAlarms() } returns true
+            },
+            deviceEnvironmentProvider = object : DeviceEnvironmentProvider {
+                override fun current() = DeviceEnvironment("Pixel 9", "1.0.0", "16")
+            },
+            clock = fixedClock,
+            applicationScope = backgroundScope,
+        )
+
+        repo.ensureDeviceRegistered(DeviceRegistrationReason.COLD_START)
+        val logoutJob = async { barrier.beginLogoutAndCleanup { repo.revokeCurrentDeviceBestEffort() } }
+        runCurrent()
+        cleanupEntered.await()
+
+        // Race stale revocation handler for userA while CLEAR_USER_DATASTORE holds cleanupPersistenceLock.
+        val revokeJob = launch { repo.handleDeviceRevokedOrInvalid(userA, device1) }
+        runCurrent()
+        allowCleanupFinish.complete(Unit)
+        logoutJob.await()
+        revokeJob.join()
+
+        assertNull(store.getRevokedStateForUser(userA))
+        assertNull(store.getForUser(userA))
+        assertEquals(DeviceSessionStatus.Unregistered, repo.deviceSessionStatus.value)
+    }
+
+    @Test
+    fun authRepositorySignOutBestEffort_rethrowsCancellationException() = runTest {
+        val client = mockk<SupabaseClient>()
+        val provider = mockk<SupabaseClientProvider> { every { clientOrNull() } returns client }
+        val repo = AuthRepositoryImpl(
+            clientProvider = provider,
+            appConfig = mockk<AppConfig>(),
+            signOutInvoker = { _, _ -> throw kotlinx.coroutines.CancellationException("cancelled") },
+        )
+        var rethrown = false
+        try {
+            repo.signOutBestEffort()
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            rethrown = true
+        }
+        assertTrue(rethrown)
     }
 
     @Test
@@ -321,7 +634,7 @@ class DeviceRepositoryImplTest {
     }
 
     @Test
-    fun handleDeviceRevokedOrInvalid_clearsOnlyMatchingOwnerAndDeviceId() = runTest {
+    fun handleDeviceRevokedOrInvalid_preservesRevokedIdAndBlocksTaintedReRegistration() = runTest {
         val h = TestHarness(scope = this, currentUser = userA)
         h.repo.ensureDeviceRegistered(DeviceRegistrationReason.COLD_START)
         assertEquals(device1, h.store.getForUser(userA)?.deviceId)
@@ -334,12 +647,34 @@ class DeviceRepositoryImplTest {
         h.repo.handleDeviceRevokedOrInvalid(userA, device2)
         assertEquals(device1, h.store.getForUser(userA)?.deviceId)
 
-        // Matching owner + deviceId clears cleanly and next ON_START re-registers
+        // Matching owner + deviceId clears active identity, preserves revokedDeviceId, and fails closed.
         h.repo.handleDeviceRevokedOrInvalid(userA, device1)
         assertNull(h.store.getForUser(userA))
-        h.repo.ensureDeviceRegistered(DeviceRegistrationReason.ON_START)
-        assertEquals(2, h.transport.calls.size)
-        assertEquals(device1, h.store.getForUser(userA)?.deviceId)
+        assertEquals(device1, h.store.getRevokedStateForUser(userA)?.revokedDeviceId)
+        assertEquals(
+            DeviceSessionStatus.RevokedReauthRequired(userA, device1),
+            h.repo.deviceSessionStatus.value,
+        )
+
+        // ON_START, POST_AUTH, and RECOVERY_AFTER_REVOKED must NOT bypass revoked-device state.
+        assertEquals(
+            AppResult.Failure(AppError.DeviceRevokedOrInvalid),
+            h.repo.ensureDeviceRegistered(DeviceRegistrationReason.ON_START),
+        )
+        assertEquals(
+            AppResult.Failure(AppError.DeviceRevokedOrInvalid),
+            h.repo.ensureDeviceRegistered(DeviceRegistrationReason.POST_AUTH),
+        )
+        assertEquals(
+            AppResult.Failure(AppError.DeviceRevokedOrInvalid),
+            h.repo.ensureDeviceRegistered(DeviceRegistrationReason.RECOVERY_AFTER_REVOKED),
+        )
+        assertEquals(1, h.transport.calls.size)
+        assertEquals(device1, h.store.getRevokedStateForUser(userA)?.revokedDeviceId)
+        assertEquals(
+            DeviceSessionStatus.RevokedReauthRequired(userA, device1),
+            h.repo.deviceSessionStatus.value,
+        )
     }
 
     @Test
@@ -369,12 +704,12 @@ class DeviceRepositoryImplTest {
     }
 
     @Test
-    fun revokeCurrentDeviceBestEffort_sendsDeviceIdAndToken_swallowsErrors_andAllowsSubsequentSession() = runTest {
+    fun revokeCurrentDeviceBestEffort_sendsLogoutRevoke_swallowsErrors_andAllowsSubsequentSession() = runTest {
         val h = TestHarness(
             scope = this,
             currentUser = userA,
             handler = { _, jsonBody ->
-                if (jsonBody.contains("\"revoke\"")) {
+                if (jsonBody.contains("\"logout_revoke\"")) {
                     AppResult.Failure(AppError.NetworkUnavailable)
                 } else {
                     AppResult.Success(
@@ -393,9 +728,10 @@ class DeviceRepositoryImplTest {
         val revokeCall = h.transport.lastCall()
         assertTrue(revokeCall.viaDeviceRevokeCleanupPath)
         val obj = revokeCall.bodyAsJsonObject()
-        assertEquals("revoke", obj["action"]?.jsonPrimitive?.content)
+        assertEquals("logout_revoke", obj["action"]?.jsonPrimitive?.content)
         assertEquals(device1, obj["device_id"]?.jsonPrimitive?.content)
         assertEquals("mock_fcm_token_1", obj["fcm_token"]?.jsonPrimitive?.content)
+        assertEquals(DeviceSessionStatus.Unregistered, h.repo.deviceSessionStatus.value)
 
         // Subsequent session for user B registers cleanly without epoch corruption.
         h.store.clear()
@@ -404,6 +740,37 @@ class DeviceRepositoryImplTest {
         val nextReg = h.repo.ensureDeviceRegistered(DeviceRegistrationReason.COLD_START)
         assertTrue(nextReg is AppResult.Success)
         assertEquals(userB, h.store.getForUser(userB)?.ownerUserId)
+    }
+
+    @Test
+    fun revokeCurrentDeviceBestEffort_skipsNetworkWhenSessionAlreadyInvalidated() = runTest {
+        val h = TestHarness(scope = this, currentUser = userA)
+        h.repo.ensureDeviceRegistered(DeviceRegistrationReason.COLD_START)
+        h.currentUser = null
+
+        h.repo.revokeCurrentDeviceBestEffort()
+        assertEquals(1, h.transport.calls.size)
+        assertEquals(DeviceSessionStatus.Unregistered, h.repo.deviceSessionStatus.value)
+    }
+
+    @Test
+    fun authRepositorySignOutBestEffort_usesLocalScopeOnlyAndSwallowsErrors() = runTest {
+        val scopes = mutableListOf<SignOutScope>()
+        val client = mockk<SupabaseClient>()
+        val provider = mockk<SupabaseClientProvider> {
+            every { clientOrNull() } returns client
+        }
+        val repo = AuthRepositoryImpl(
+            clientProvider = provider,
+            appConfig = mockk<AppConfig>(),
+            signOutInvoker = { _, scope ->
+                scopes += scope
+                throw RuntimeException("simulated network failure")
+            },
+        )
+
+        repo.signOutBestEffort()
+        assertEquals(listOf(SignOutScope.LOCAL), scopes)
     }
 
     @Test
@@ -616,7 +983,10 @@ class DeviceRepositoryImplTest {
         val r2 = rotation.await()
         assertTrue(r1 is AppResult.Success && r2 is AppResult.Success)
         assertEquals(2, h.transport.calls.size)
-        assertEquals("mock_fcm_token_2", h.transport.lastCall().bodyAsJsonObject()["fcm_token"]?.jsonPrimitive?.content)
+        val rotateJson = h.transport.lastCall().bodyAsJsonObject()
+        assertEquals("rotate_token", rotateJson["action"]?.jsonPrimitive?.content)
+        assertEquals(device1, rotateJson["device_id"]?.jsonPrimitive?.content)
+        assertEquals("mock_fcm_token_2", rotateJson["fcm_token"]?.jsonPrimitive?.content)
         assertEquals(device2, h.store.getForUser(userA)?.deviceId)
         assertEquals(false, h.store.getForUser(userA)?.isPrimaryAlarmDevice)
     }
@@ -671,6 +1041,35 @@ class DeviceRepositoryImplTest {
 
         assertEquals(AppResult.Failure(AppError.Unauthorized), inFlight.await())
         assertNull(h.store.getIdentity())
+        assertEquals(DeviceSessionStatus.Unregistered, h.repo.deviceSessionStatus.value)
+    }
+
+    @Test
+    fun mixedCaseUuid_registersRotatesAndRevokesConsistently_andAccountSwitchPreservesUserBStatus() = runTest {
+        val h = TestHarness(scope = this, currentUser = userA.uppercase())
+        h.barrierStore.lastActiveUserId = userA
+
+        assertTrue(h.repo.ensureDeviceRegistered(DeviceRegistrationReason.COLD_START) is AppResult.Success)
+        assertTrue(h.repo.syncPendingTokenRotation(userA) is AppResult.Success)
+        assertEquals("rotate_token", h.transport.lastCall().bodyAsJsonObject()["action"]?.jsonPrimitive?.content)
+
+        // Revoke using mixed-case owner and device ID.
+        h.repo.handleDeviceRevokedOrInvalid(userA, device1.uppercase())
+        assertNull(h.store.getForUser(userA))
+        assertEquals(device1, h.store.getRevokedStateForUser(userA.uppercase())?.revokedDeviceId)
+        assertTrue(h.repo.deviceSessionStatus.value is DeviceSessionStatus.RevokedReauthRequired)
+
+        // Switch to User B and ensure a stale revocation for User A cannot overwrite User B's Active status.
+        h.store.clear()
+        h.currentUser = userB
+        h.barrierStore.lastActiveUserId = userB
+        assertTrue(h.repo.ensureDeviceRegistered(DeviceRegistrationReason.COLD_START) is AppResult.Success)
+        val userBStatus = DeviceSessionStatus.Active(userB, device1, isPrimaryAlarmDevice = true)
+        assertEquals(userBStatus, h.repo.deviceSessionStatus.value)
+
+        h.repo.handleDeviceRevokedOrInvalid(userA, device1)
+        assertEquals(userBStatus, h.repo.deviceSessionStatus.value)
+        assertEquals(device1, h.store.getForUser(userB)?.deviceId)
     }
 
     @Test
@@ -703,6 +1102,10 @@ class DeviceRepositoryImplTest {
         assertEquals(grant, data.reEnrollmentToken)
         assertEquals(ts, data.expiresAt)
         assertEquals(1, h.transport.calls.size)
+        assertEquals(
+            DeviceSessionStatus.ReEnrollmentRequired(userA, device1),
+            h.repo.deviceSessionStatus.value,
+        )
     }
 
     @Test
@@ -734,6 +1137,10 @@ class DeviceRepositoryImplTest {
         assertNotNull(stored)
         assertEquals(device1, stored?.deviceId)
         assertEquals(true, stored?.isPrimaryAlarmDevice)
+        assertEquals(
+            DeviceSessionStatus.Active(userA, device1, isPrimaryAlarmDevice = true),
+            h.repo.deviceSessionStatus.value,
+        )
         // Ensure raw FCM token and grant token are NEVER persisted in DeviceIdentityStore.
         val rawPrefs = h.prefs.values.values.joinToString("|")
         assertFalse(rawPrefs.contains("rotated-fcm-xyz"))
@@ -765,5 +1172,6 @@ class DeviceRepositoryImplTest {
 
         assertEquals(AppResult.Failure(AppError.Unauthorized), inFlight.await())
         assertNull(h.store.getIdentity())
+        assertEquals(DeviceSessionStatus.Unregistered, h.repo.deviceSessionStatus.value)
     }
 }

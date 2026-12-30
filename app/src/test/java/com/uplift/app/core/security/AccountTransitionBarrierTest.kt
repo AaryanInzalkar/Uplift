@@ -599,4 +599,22 @@ class AccountTransitionBarrierTest {
         assertEquals(BarrierResult.Clean, recoveryBarrier.recoverIfDirtyOnStartup())
         assertEquals(listOf("sender_alarm_refresh"), recoveryClient.cancelledTags)
     }
+
+    @Test
+    fun withCleanAccountFence_matchesMixedCaseUuidConsistentlyWithSuspendFence() = runTest {
+        val lower = "11111111-1111-4111-8111-111111111111"
+        val upper = lower.uppercase()
+        val other = "22222222-2222-4222-8222-222222222222"
+        val store = InMemoryBarrierStore(isCleanupInProgress = false, lastActiveUserId = lower)
+        val barrier = AccountTransitionBarrier(
+            stateStore = store,
+            stageRunners = AccountCleanupStage.entries.associateWith { {} },
+        )
+        val gen = barrier.currentTransitionGeneration()
+
+        assertEquals("ok-sync", barrier.withCleanAccountFence(upper, gen) { "ok-sync" })
+        assertEquals("ok-suspend", barrier.withCleanAccountFenceSuspend(upper, gen) { "ok-suspend" })
+        assertNull(barrier.withCleanAccountFence(other, gen) { "nope" })
+        assertNull(barrier.withCleanAccountFenceSuspend(other, gen) { "nope" })
+    }
 }
