@@ -103,11 +103,28 @@ class RemoteAlarmTriggerAndWalTest {
                 lastSyncedOsVersion = "16",
                 lastRegisteredAtEpochMs = baseNow.toEpochMilli(),
             )
+            var revoked: com.uplift.app.core.security.StoredRevokedDeviceState? = null
             override fun getIdentity() = id
-            override fun getForUser(ownerUserId: String) = id?.takeIf { it.ownerUserId == ownerUserId }
-            override fun saveIdentity(identity: StoredDeviceIdentity) = true
+            override fun getForUser(ownerUserId: String) =
+                id?.takeIf { it.ownerUserId.equals(ownerUserId, ignoreCase = true) }
+            override fun saveIdentity(identity: StoredDeviceIdentity): Boolean {
+                id = identity
+                revoked = null
+                return true
+            }
             override fun updatePrimaryStatus(ownerUserId: String, deviceId: String, isPrimary: Boolean) = true
-            override fun clear() = true
+            override fun clear(): Boolean {
+                id = null
+                revoked = null
+                return true
+            }
+            override fun getRevokedStateForUser(ownerUserId: String) =
+                revoked?.takeIf { it.ownerUserId.equals(ownerUserId, ignoreCase = true) }
+            override fun markRevoked(ownerUserId: String, revokedDeviceId: String, revokedAtEpochMs: Long): Boolean {
+                id = null
+                revoked = com.uplift.app.core.security.StoredRevokedDeviceState(ownerUserId, revokedDeviceId, revokedAtEpochMs)
+                return true
+            }
         }
         val txRunner = object : AlarmTransactionRunner {
             override suspend fun <T> runInTransaction(block: suspend () -> T): T = block()
@@ -253,7 +270,7 @@ class RemoteAlarmTriggerAndWalTest {
         assertTrue(h.instances.isEmpty())
         assertTrue(h.outbox.isEmpty())
         verify(exactly = 1) { h.scheduler.cancelAllForAlarm(5) }
-        verify(exactly = 1) { h.syncScheduler.enqueueReconcileAndFlush("remote_trigger_denied") }
+        coVerify(exactly = 1) { h.syncScheduler.enqueueReconcileAndFlushForUser(userA, "remote_trigger_denied") }
         verify(exactly = 0) { h.presenter.tryStartRemoteForegroundService(any()) }
     }
 
@@ -375,7 +392,7 @@ class RemoteAlarmTriggerAndWalTest {
         assertEquals(baseNow.plusSeconds(15 * 60).toEpochMilli(), stopped?.confirmationDeadlineEpochMs)
         // Exact permission denied -> follow-up MUST NOT fall back to approximate!
         verify(exactly = 0) { h.scheduler.scheduleAlarmTrigger(any(), any(), AlarmInstanceKind.FOLLOW_UP, any(), true, any()) }
-        verify(exactly = 1) { h.syncScheduler.enqueueConfirmationWindowCheck(alarm1, baseNow.plusSeconds(15 * 60).toEpochMilli(), h.clock.instant().toEpochMilli()) }
+        coVerify(exactly = 1) { h.syncScheduler.enqueueConfirmationWindowCheckForUser(userA, alarm1, baseNow.plusSeconds(15 * 60).toEpochMilli(), h.clock.instant().toEpochMilli()) }
 
         // Cross-alarm superseding runs cleanly without nested locks.
         h.instances["inst-1"] = h.instances["inst-1"]!!.copy(state = AlarmInstanceState.RINGING.name, confirmationDeadlineEpochMs = null)
@@ -415,7 +432,7 @@ class RemoteAlarmTriggerAndWalTest {
         h.alarms[alarm1] = h.alarms[alarm1]!!.copy(requiresReconcileBeforeRing = false)
         h.coordinator.reconcileAllEnabledAlarms("android.intent.action.BOOT_COMPLETED")
         assertTrue(h.alarms[alarm1]!!.requiresReconcileBeforeRing)
-        verify(atLeast = 1) { h.syncScheduler.enqueueReconcileAndFlush("android.intent.action.BOOT_COMPLETED") }
+        coVerify(atLeast = 1) { h.syncScheduler.enqueueReconcileAndFlushForUser(userA, "android.intent.action.BOOT_COMPLETED") }
     }
 
     @Test
@@ -627,7 +644,7 @@ class RemoteAlarmTriggerAndWalTest {
         assertEquals(AlarmInstanceState.RINGING.name, h.instances["inst-1"]?.state)
         assertTrue(h.outbox.isEmpty())
         verify(exactly = 0) { h.scheduler.scheduleAlarmTrigger(any(), any(), any(), any(), any(), any()) }
-        verify(exactly = 0) { h.syncScheduler.enqueueOutboxFlush(any()) }
+        coVerify(exactly = 0) { h.syncScheduler.enqueueOutboxFlushForUser(any(), any()) }
 
         releaseRevoke.complete(Unit)
         logoutJob.await()
@@ -682,7 +699,7 @@ class RemoteAlarmTriggerAndWalTest {
         verify(exactly = 1) { h.presenter.stopForegroundService() }
         verify(exactly = 1) { h.presenter.cancelRingingAndFallbackNotifications() }
         // 1 from Phase 2 REPORT_TRIGGERED + 1 from timeout REPORT_UNCONFIRMED(auto_silenced).
-        verify(exactly = 2) { h.syncScheduler.enqueueOutboxFlush() }
+        coVerify(exactly = 2) { h.syncScheduler.enqueueOutboxFlushForUser(userA, 0L) }
     }
 
     @Test
@@ -726,5 +743,71 @@ class RemoteAlarmTriggerAndWalTest {
         assertTrue(h2.outbox.isEmpty())
         verify(exactly = 0) { h2.presenter.postAutoSilencedNotification(any()) }
         verify(exactly = 0) { h2.scheduler.scheduleAlarmTrigger(alarm2, 6, AlarmInstanceKind.FOLLOW_UP, any(), any(), any()) }
+    }
+
+    @Test
+    fun bootAndPackageReplaceWithEmptyLocalCache_enqueuesReconcileForActiveDevice_andSkipsWhenRevoked() = runTest {
+        // 1. BOOT_COMPLETED with empty local remote alarm cache + active non-revoked device -> enqueues reconcile.
+        val hBoot = Harness()
+        assertTrue(hBoot.alarms.isEmpty())
+        hBoot.delegate.handleRemoteSystemReconciliationOffline(userA, android.content.Intent.ACTION_BOOT_COMPLETED)
+        coVerify(exactly = 1) {
+            hBoot.syncScheduler.enqueueReconcileAndFlushForUser(userA, android.content.Intent.ACTION_BOOT_COMPLETED)
+        }
+
+        // 2. MY_PACKAGE_REPLACED with empty local remote alarm cache + active non-revoked device -> enqueues reconcile.
+        val hReplace = Harness()
+        assertTrue(hReplace.alarms.isEmpty())
+        hReplace.delegate.handleRemoteSystemReconciliationOffline(userA, android.content.Intent.ACTION_MY_PACKAGE_REPLACED)
+        coVerify(exactly = 1) {
+            hReplace.syncScheduler.enqueueReconcileAndFlushForUser(userA, android.content.Intent.ACTION_MY_PACKAGE_REPLACED)
+        }
+
+        // 3. Revoked device NEVER enqueues recipient sync on boot or when cached alarms exist.
+        val hRevokedEmpty = Harness()
+        hRevokedEmpty.identityStore.markRevoked(userA, deviceId, baseNow.toEpochMilli())
+        hRevokedEmpty.delegate.handleRemoteSystemReconciliationOffline(userA, android.content.Intent.ACTION_BOOT_COMPLETED)
+        coVerify(exactly = 0) { hRevokedEmpty.syncScheduler.enqueueReconcileAndFlushForUser(any(), any()) }
+
+        val hRevokedWithAlarm = Harness()
+        hRevokedWithAlarm.seedRemote(id = alarm1, reqCode = 5)
+        hRevokedWithAlarm.identityStore.markRevoked(userA, deviceId, baseNow.toEpochMilli())
+        hRevokedWithAlarm.delegate.handleRemoteSystemReconciliationOffline(userA, android.content.Intent.ACTION_BOOT_COMPLETED)
+        assertTrue(hRevokedWithAlarm.alarms[alarm1]!!.requiresReconcileBeforeRing)
+        coVerify(exactly = 0) { hRevokedWithAlarm.syncScheduler.enqueueReconcileAndFlushForUser(any(), any()) }
+        coVerify(exactly = 0) { hRevokedWithAlarm.syncScheduler.enqueueOutboxFlushForUser(any(), any()) }
+    }
+
+    @Test
+    fun lifecycleDelegate_neverAwaitsWorkManagerWhileHoldingAlarmLock() = runTest {
+        val h = Harness()
+        h.seedRemote(id = alarm1, reqCode = 5, syncStatus = AlarmSyncStatus.PENDING_SYNC, requiresReconcile = true)
+
+        var exclusiveLockAcquiredDuringReconcileEnqueue = false
+        coEvery { h.syncScheduler.enqueueReconcileAndFlushForUser(userA, "remote_trigger_denied") } coAnswers {
+            // Acquiring withExclusiveCleanupLock succeeds ONLY if no withAlarmLock (cleanupGate shared) is held!
+            h.lockManager.withExclusiveCleanupLock {
+                exclusiveLockAcquiredDuringReconcileEnqueue = true
+            }
+        }
+        assertNull(h.delegate.handleRemoteTriggered(alarm1, AlarmInstanceKind.PRIMARY))
+        assertTrue(exclusiveLockAcquiredDuringReconcileEnqueue)
+
+        // Also verify Phase 2 ALERT_DISPATCHED outbox enqueue runs strictly outside withAlarmLock.
+        val h2 = Harness()
+        h2.seedRemote(id = alarm2, reqCode = 6)
+        h2.delegate.handleRemoteTriggered(alarm2, AlarmInstanceKind.PRIMARY)
+        val inst = h2.instances.values.single()
+        var exclusiveLockAcquiredDuringOutboxEnqueue = false
+        coEvery { h2.syncScheduler.enqueueOutboxFlushForUser(userA, 0L) } coAnswers {
+            h2.lockManager.withExclusiveCleanupLock {
+                exclusiveLockAcquiredDuringOutboxEnqueue = true
+            }
+        }
+        val act = h2.delegate.activateRemoteRingingInService(alarm2, inst.id) {
+            AlertStartOutcome(audioStarted = true, vibrationStarted = false)
+        }
+        assertTrue(act is RemoteServiceActivationResult.ContinueRinging)
+        assertTrue(exclusiveLockAcquiredDuringOutboxEnqueue)
     }
 }

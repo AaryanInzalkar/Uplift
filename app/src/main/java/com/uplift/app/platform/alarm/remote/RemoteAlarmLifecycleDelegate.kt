@@ -76,6 +76,44 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
     private val appConfig: AppConfig,
 ) {
 
+    internal sealed interface PostLockSyncAction {
+        val ownerUserId: String
+
+        data class OutboxFlush(
+            override val ownerUserId: String,
+        ) : PostLockSyncAction
+
+        data class ReconcileAndFlush(
+            override val ownerUserId: String,
+            val triggerReason: String,
+        ) : PostLockSyncAction
+
+        data class ConfirmationWindowCheck(
+            override val ownerUserId: String,
+            val alarmId: String,
+            val deadlineEpochMs: Long,
+            val nowEpochMs: Long,
+        ) : PostLockSyncAction
+    }
+
+    internal data class DeferredTriggerResult(
+        val deliveryMode: AlarmDeliveryMode?,
+        val postAction: PostLockSyncAction? = null,
+    ) {
+        val enqueuedOutbox: Boolean
+            get() = postAction is PostLockSyncAction.OutboxFlush
+    }
+
+    private data class FallbackDispatchResult(
+        val deliveryMode: AlarmDeliveryMode,
+        val enqueuedOutbox: Boolean,
+    )
+
+    private data class RingTimeoutLockedResult(
+        val instance: AlarmOccurrenceInstance?,
+        val enqueuedOutbox: Boolean,
+    )
+
     /**
      * Supersedes a concurrently ringing remote alarm inside its OWN independent alarm lock.
      * MUST be called BEFORE acquiring the incoming alarm's lock (never nest two alarm locks).
@@ -85,6 +123,7 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
         otherInstanceId: String,
     ) {
         if (accountTransitionBarrier.isCleanupPending()) return
+        var postAction: PostLockSyncAction? = null
         lockManager.withAlarmLock(otherAlarmId) { token ->
             if (accountTransitionBarrier.isCleanupPending()) return@withAlarmLock
             val otherAlarm = localAlarmDao.getAlarm(otherAlarmId)?.toDomain() ?: return@withAlarmLock
@@ -141,12 +180,18 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
                 // Remote follow-up is strictly exact-only (no approximate fallback).
                 schedulerGate.scheduleRemoteFollowUpLocked(token, otherAlarm, followUpAtMs)
             }
-            if (enqueuedOutbox) {
-                syncScheduler.enqueueOutboxFlush()
-            } else if (!windowExpired) {
-                syncScheduler.enqueueConfirmationWindowCheck(otherAlarm.id, deadlineMs, nowMs)
+            postAction = when {
+                enqueuedOutbox -> PostLockSyncAction.OutboxFlush(otherAlarm.ownerUserId)
+                !windowExpired -> PostLockSyncAction.ConfirmationWindowCheck(
+                    ownerUserId = otherAlarm.ownerUserId,
+                    alarmId = otherAlarm.id,
+                    deadlineEpochMs = deadlineMs,
+                    nowEpochMs = nowMs,
+                )
+                else -> null
             }
         }
+        dispatchPostLockSyncAction(postAction)
     }
 
     /**
@@ -186,32 +231,52 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
         priorSnoozeCount: Int = 0,
     ): AlarmDeliveryMode? {
         if (accountTransitionBarrier.isCleanupPending()) return null
-        return lockManager.withAlarmLock(alarmId) { token ->
-            handleRemoteTriggerLocked(
+        val deferred = lockManager.withAlarmLock(alarmId) { token ->
+            handleRemoteTriggerLockedDeferred(
                 token = token,
                 alarmId = alarmId,
                 kind = kind,
                 priorSnoozeCount = priorSnoozeCount,
             )
         }
+        dispatchPostLockSyncAction(deferred.postAction)
+        return deferred.deliveryMode
     }
 
     /**
-     * Called while already holding [token] for [alarmId] (including grace-window recovery
-     * directly from [RemoteAlarmReconciler]).
+     * Called while already holding [token] for [alarmId]. Never awaits WorkManager operations
+     * under the alarm lock; callers owning the lock must dispatch any returned sync action
+     * after releasing the lock.
      */
     suspend fun handleRemoteTriggerLocked(
         token: AlarmLockToken,
         alarmId: String,
         kind: AlarmInstanceKind,
         priorSnoozeCount: Int = 0,
-    ): AlarmDeliveryMode? {
-        lockManager.assertActiveToken(token, alarmId)
-        if (accountTransitionBarrier.isCleanupPending()) return null
+    ): AlarmDeliveryMode? = handleRemoteTriggerLockedDeferred(
+        token = token,
+        alarmId = alarmId,
+        kind = kind,
+        priorSnoozeCount = priorSnoozeCount,
+    ).deliveryMode
 
-        val alarm = localAlarmDao.getAlarm(alarmId)?.toDomain() ?: return null
-        if (alarm.alarmType != AlarmType.REMOTE) return null
-        if (!isOwnerActive(alarm.ownerUserId)) return null
+    /**
+     * Lock-owned trigger handler returning any follow-up WorkManager scheduling action so
+     * callers (such as [handleRemoteTriggered] and [RemoteAlarmReconciler]) always execute
+     * `Operation.await()` strictly outside `withAlarmLock`.
+     */
+    internal suspend fun handleRemoteTriggerLockedDeferred(
+        token: AlarmLockToken,
+        alarmId: String,
+        kind: AlarmInstanceKind,
+        priorSnoozeCount: Int = 0,
+    ): DeferredTriggerResult {
+        lockManager.assertActiveToken(token, alarmId)
+        if (accountTransitionBarrier.isCleanupPending()) return DeferredTriggerResult(null)
+
+        val alarm = localAlarmDao.getAlarm(alarmId)?.toDomain() ?: return DeferredTriggerResult(null)
+        if (alarm.alarmType != AlarmType.REMOTE) return DeferredTriggerResult(null)
+        if (!isOwnerActive(alarm.ownerUserId)) return DeferredTriggerResult(null)
 
         val identity = deviceIdentityStore.getForUser(alarm.ownerUserId)
         val isPrimaryForAlarm = identity != null &&
@@ -225,8 +290,13 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
             )
             if (eligibility !is RemoteRingEligibility.Eligible) {
                 schedulerGate.cancelAllRemoteSlotsLocked(token, alarm.id, alarm.alarmRequestCode)
-                syncScheduler.enqueueReconcileAndFlush("remote_trigger_denied")
-                return null
+                return DeferredTriggerResult(
+                    deliveryMode = null,
+                    postAction = PostLockSyncAction.ReconcileAndFlush(
+                        ownerUserId = alarm.ownerUserId,
+                        triggerReason = "remote_trigger_denied",
+                    ),
+                )
             }
         } else {
             // SNOOZE / FOLLOW_UP belong to an already-triggered remote wake cycle.
@@ -239,8 +309,13 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
                 alarm.status == AlarmStatus.CANCELLED
             ) {
                 schedulerGate.cancelAllRemoteSlotsLocked(token, alarm.id, alarm.alarmRequestCode)
-                syncScheduler.enqueueReconcileAndFlush("remote_followup_or_snooze_denied")
-                return null
+                return DeferredTriggerResult(
+                    deliveryMode = null,
+                    postAction = PostLockSyncAction.ReconcileAndFlush(
+                        ownerUserId = alarm.ownerUserId,
+                        triggerReason = "remote_followup_or_snooze_denied",
+                    ),
+                )
             }
         }
 
@@ -306,16 +381,20 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
 
         // Silent foreground service launch does NOT prove alert dispatch; Phase 2 runs in AlarmRingingService.
         if (presenter.tryStartRemoteForegroundService(state)) {
-            return AlarmDeliveryMode.FOREGROUND_SERVICE
+            return DeferredTriggerResult(AlarmDeliveryMode.FOREGROUND_SERVICE)
         }
 
         // Foreground service blocked: attempt audible fallback notification with strict precheck.
-        return attemptAudibleFallbackLocked(
+        val fallback = attemptAudibleFallbackLocked(
             token = token,
             alarm = alarm,
             instance = phase1Instance,
             state = state,
             deviceId = identity?.deviceId,
+        )
+        return DeferredTriggerResult(
+            deliveryMode = fallback.deliveryMode,
+            postAction = if (fallback.enqueuedOutbox) PostLockSyncAction.OutboxFlush(alarm.ownerUserId) else null,
         )
     }
 
@@ -333,7 +412,8 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
         if (accountTransitionBarrier.isCleanupPending()) {
             return RemoteServiceActivationResult.AbortSilence
         }
-        return lockManager.withAlarmLock(alarmId) { token ->
+        var postAction: PostLockSyncAction? = null
+        val activationResult = lockManager.withAlarmLock(alarmId) { token ->
             if (accountTransitionBarrier.isCleanupPending()) {
                 return@withAlarmLock RemoteServiceActivationResult.AbortSilence
             }
@@ -352,7 +432,10 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
             val autoSilenceAt = instance.autoSilenceAtEpochMs
                 ?: (nowMs + appConfig.maxAlarmRingDurationMinutes * 60_000L)
             if (nowMs >= autoSilenceAt) {
-                handleRemoteRingTimeoutLocked(token, alarm, instance, nowMs)
+                val timeoutResult = handleRemoteRingTimeoutLocked(token, alarm, instance, nowMs)
+                if (timeoutResult.enqueuedOutbox) {
+                    postAction = PostLockSyncAction.OutboxFlush(alarm.ownerUserId)
+                }
                 return@withAlarmLock RemoteServiceActivationResult.AbortSilence
             }
 
@@ -413,18 +496,21 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
             val identity = deviceIdentityStore.getForUser(alarm.ownerUserId)
 
             if (outcome.anyOutputStarted) {
-                commitAlertDispatchedAtomically(
+                val enqueuedOutbox = commitAlertDispatchedAtomically(
                     alarm = alarm,
                     instance = instance,
                     deliveryMode = AlarmDeliveryMode.FOREGROUND_SERVICE,
                     dispatchEpochMs = dispatchMs,
                     deviceId = identity?.deviceId,
                 )
+                if (enqueuedOutbox) {
+                    postAction = PostLockSyncAction.OutboxFlush(alarm.ownerUserId)
+                }
                 return@withAlarmLock RemoteServiceActivationResult.ContinueRinging(activeState)
             }
 
             // Step 3: Both audio and vibration failed -> try strict audible fallback notification.
-            val fallbackMode = attemptAudibleFallbackLocked(
+            val fallback = attemptAudibleFallbackLocked(
                 token = token,
                 alarm = alarm,
                 instance = instance.copy(triggerEvidence = AlarmTriggerEvidence.ALERT_STARTING),
@@ -432,13 +518,18 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
                 deviceId = identity?.deviceId,
                 alreadyStarting = true,
             )
-            if (fallbackMode == AlarmDeliveryMode.FALLBACK_AUDIBLE_NOTIFICATION) {
+            if (fallback.enqueuedOutbox) {
+                postAction = PostLockSyncAction.OutboxFlush(alarm.ownerUserId)
+            }
+            if (fallback.deliveryMode == AlarmDeliveryMode.FALLBACK_AUDIBLE_NOTIFICATION) {
                 RemoteServiceActivationResult.SwitchToFallbackNotification
             } else {
                 // Keep ALERT_STARTING (never downgrade, never fabricate REPORT_TRIGGERED).
                 RemoteServiceActivationResult.AbortSilence
             }
         }
+        dispatchPostLockSyncAction(postAction)
+        return activationResult
     }
 
     /**
@@ -449,7 +540,8 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
         instanceId: String,
     ): Boolean {
         if (accountTransitionBarrier.isCleanupPending()) return false
-        return lockManager.withAlarmLock(alarmId) { token ->
+        var postAction: PostLockSyncAction? = null
+        val promoted = lockManager.withAlarmLock(alarmId) { token ->
             if (accountTransitionBarrier.isCleanupPending()) return@withAlarmLock false
             val alarm = localAlarmDao.getAlarm(alarmId)?.toDomain() ?: return@withAlarmLock false
             if (alarm.alarmType != AlarmType.REMOTE || !isOwnerActive(alarm.ownerUserId)) {
@@ -468,7 +560,10 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
             val autoSilenceAt = instance.autoSilenceAtEpochMs
                 ?: (nowMs + appConfig.maxAlarmRingDurationMinutes * 60_000L)
             if (nowMs >= autoSilenceAt) {
-                handleRemoteRingTimeoutLocked(token, alarm, instance, nowMs)
+                val timeoutResult = handleRemoteRingTimeoutLocked(token, alarm, instance, nowMs)
+                if (timeoutResult.enqueuedOutbox) {
+                    postAction = PostLockSyncAction.OutboxFlush(alarm.ownerUserId)
+                }
                 return@withAlarmLock false
             }
 
@@ -496,6 +591,8 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
             }
             started
         }
+        dispatchPostLockSyncAction(postAction)
+        return promoted
     }
 
     suspend fun handleRemoteUserStop(
@@ -507,7 +604,8 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
             presenter.cancelRingingAndFallbackNotifications()
             return null
         }
-        return lockManager.withAlarmLock(alarmId) { token ->
+        var postAction: PostLockSyncAction? = null
+        val stopped = lockManager.withAlarmLock(alarmId) { token ->
             val alarm = localAlarmDao.getAlarm(alarmId)?.toDomain() ?: return@withAlarmLock null
             if (accountTransitionBarrier.isCleanupPending() || !isOwnerActive(alarm.ownerUserId)) {
                 presenter.stopForegroundService()
@@ -577,13 +675,20 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
             presenter.stopForegroundService()
             presenter.cancelRingingAndFallbackNotifications()
 
-            if (enqueuedExpired) {
-                syncScheduler.enqueueOutboxFlush()
-            } else if (!windowExpired) {
-                syncScheduler.enqueueConfirmationWindowCheck(alarm.id, deadlineMs, nowMs)
+            postAction = when {
+                enqueuedExpired -> PostLockSyncAction.OutboxFlush(alarm.ownerUserId)
+                !windowExpired -> PostLockSyncAction.ConfirmationWindowCheck(
+                    ownerUserId = alarm.ownerUserId,
+                    alarmId = alarm.id,
+                    deadlineEpochMs = deadlineMs,
+                    nowEpochMs = nowMs,
+                )
+                else -> null
             }
             updatedInstance
         }
+        dispatchPostLockSyncAction(postAction)
+        return stopped
     }
 
     suspend fun handleRemoteSnooze(
@@ -639,7 +744,8 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
             presenter.cancelRingingAndFallbackNotifications()
             return null
         }
-        return lockManager.withAlarmLock(alarmId) { token ->
+        var postAction: PostLockSyncAction? = null
+        val resolved = lockManager.withAlarmLock(alarmId) { token ->
             val alarm = localAlarmDao.getAlarm(alarmId)?.toDomain() ?: return@withAlarmLock null
             if (accountTransitionBarrier.isCleanupPending() || !isOwnerActive(alarm.ownerUserId)) {
                 presenter.stopForegroundService()
@@ -648,8 +754,14 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
             }
             val instance = localAlarmDao.getInstance(instanceId)?.toDomain() ?: return@withAlarmLock null
             val nowMs = clock.instant().toEpochMilli()
-            handleRemoteRingTimeoutLocked(token, alarm, instance, nowMs)
+            val timeoutResult = handleRemoteRingTimeoutLocked(token, alarm, instance, nowMs)
+            if (timeoutResult.enqueuedOutbox) {
+                postAction = PostLockSyncAction.OutboxFlush(alarm.ownerUserId)
+            }
+            timeoutResult.instance
         }
+        dispatchPostLockSyncAction(postAction)
+        return resolved
     }
 
     suspend fun handleRemoteConfirmWakeUp(
@@ -661,7 +773,8 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
             presenter.cancelRingingAndFallbackNotifications()
             return AlarmStateMachine.TransitionResult.Rejected("Account transition in progress.")
         }
-        return lockManager.withAlarmLock(alarmId) { token ->
+        var postAction: PostLockSyncAction? = null
+        val transition = lockManager.withAlarmLock(alarmId) { token ->
             val alarm = localAlarmDao.getAlarm(alarmId)?.toDomain()
                 ?: return@withAlarmLock AlarmStateMachine.TransitionResult.Rejected("Alarm record not found.")
             if (accountTransitionBarrier.isCleanupPending() || !isOwnerActive(alarm.ownerUserId)) {
@@ -729,12 +842,14 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
                     presenter.cancelRingingAndFallbackNotifications()
                 }
                 if (enqueuedConfirm) {
-                    syncScheduler.enqueueOutboxFlush()
+                    postAction = PostLockSyncAction.OutboxFlush(alarm.ownerUserId)
                 }
                 return@withAlarmLock result.copy(instance = updatedInstance)
             }
             result
         }
+        dispatchPostLockSyncAction(postAction)
+        return transition
     }
 
     /**
@@ -745,12 +860,38 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
         ownerUserId: String,
         triggerAction: String?,
     ) {
-        if (accountTransitionBarrier.isCleanupPending()) return
+        if (accountTransitionBarrier.isCleanupPending() || !isOwnerActive(ownerUserId)) return
         val remoteAlarms = localAlarmDao.getRemoteAlarmsForUser(ownerUserId).map { it.toDomain() }
-        if (remoteAlarms.isEmpty() && triggerAction != ACTION_EXACT_ALARM_STATE_CHANGED) return
+        val isPermissionChange = triggerAction == ACTION_EXACT_ALARM_STATE_CHANGED
+        val isBootOrPackageReplace = triggerAction == Intent.ACTION_BOOT_COMPLETED ||
+            triggerAction == Intent.ACTION_MY_PACKAGE_REPLACED
+        val isRevoked = deviceIdentityStore.getRevokedStateForUser(ownerUserId) != null
+
+        if (remoteAlarms.isEmpty()) {
+            if (isPermissionChange) {
+                deviceRepository.ensureDeviceRegistered(DeviceRegistrationReason.CAPABILITY_CHANGED)
+                if (canScheduleForOwner(ownerUserId) && deviceIdentityStore.getForUser(ownerUserId) != null) {
+                    syncScheduler.enqueueReconcileAndFlushForUser(
+                        ownerUserId = ownerUserId,
+                        triggerReason = triggerAction ?: "system_reconcile",
+                    )
+                }
+                return
+            }
+            if (isBootOrPackageReplace &&
+                !isRevoked &&
+                deviceIdentityStore.getForUser(ownerUserId) != null &&
+                canScheduleForOwner(ownerUserId)
+            ) {
+                syncScheduler.enqueueReconcileAndFlushForUser(
+                    ownerUserId = ownerUserId,
+                    triggerReason = triggerAction ?: "system_reconcile",
+                )
+            }
+            return
+        }
 
         val nowMs = clock.instant().toEpochMilli()
-        val isPermissionChange = triggerAction == ACTION_EXACT_ALARM_STATE_CHANGED
         val exactGranted = permissionChecker.canScheduleExactAlarms()
         val deviceId = deviceIdentityStore.getForUser(ownerUserId)?.deviceId
         var revokedCount = 0
@@ -856,10 +997,17 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
             }
             deviceRepository.ensureDeviceRegistered(DeviceRegistrationReason.CAPABILITY_CHANGED)
         }
+        // Revalidate account and non-revoked state strictly outside alarm locks before awaiting WorkManager.
+        if (!canScheduleForOwner(ownerUserId)) return
         if (enqueuedOutbox) {
-            syncScheduler.enqueueOutboxFlush()
+            syncScheduler.enqueueOutboxFlushForUser(ownerUserId = ownerUserId)
         }
-        syncScheduler.enqueueReconcileAndFlush(triggerAction ?: "system_reconcile")
+        if (canScheduleForOwner(ownerUserId)) {
+            syncScheduler.enqueueReconcileAndFlushForUser(
+                ownerUserId = ownerUserId,
+                triggerReason = triggerAction ?: "system_reconcile",
+            )
+        }
     }
 
     private suspend fun handleRemoteRingTimeoutLocked(
@@ -867,7 +1015,7 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
         alarm: LocalAlarm,
         instance: AlarmOccurrenceInstance,
         nowMs: Long,
-    ): AlarmOccurrenceInstance? {
+    ): RingTimeoutLockedResult {
         // Never resurrect cancelled/terminal alarms or schedule follow-up without ALERT_DISPATCHED.
         // Exception (N1): when an alarm has already physically rung (ALERT_DISPATCHED) and
         // reconciliation later transitioned it to server "expired" / local UNCONFIRMED, timeout
@@ -899,11 +1047,13 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
             scheduler.cancelRingTimeout(alarm.alarmRequestCode)
             presenter.stopForegroundService()
             presenter.cancelRingingAndFallbackNotifications()
-            return resolved
+            return RingTimeoutLockedResult(resolved, enqueuedOutbox = false)
         }
 
         val result = AlarmStateMachine.autoSilence(instance, alarm, nowMs, appConfig)
-        if (result !is AlarmStateMachine.TransitionResult.Updated) return instance
+        if (result !is AlarmStateMachine.TransitionResult.Updated) {
+            return RingTimeoutLockedResult(instance, enqueuedOutbox = false)
+        }
         val isServerExpired = alarm.serverStatus == "expired"
         val finalInstance = if (isServerExpired) {
             result.instance.copy(followUpAtEpochMs = null)
@@ -943,10 +1093,7 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
         presenter.stopForegroundService()
         presenter.cancelRingingAndFallbackNotifications()
         presenter.postAutoSilencedNotification(alarm)
-        if (enqueued) {
-            syncScheduler.enqueueOutboxFlush()
-        }
-        return finalInstance
+        return RingTimeoutLockedResult(finalInstance, enqueuedOutbox = enqueued)
     }
 
     private suspend fun attemptAudibleFallbackLocked(
@@ -956,7 +1103,7 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
         state: ActiveRingingState,
         deviceId: String?,
         alreadyStarting: Boolean = false,
-    ): AlarmDeliveryMode {
+    ): FallbackDispatchResult {
         lockManager.assertActiveToken(token, alarm.id)
         if (!permissionChecker.canPostAudibleFallbackNotification()) {
             // No audible output was attempted: keep TRIGGER_ACCEPTED unless already ALERT_STARTING.
@@ -973,7 +1120,7 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
                     ),
                 ),
             )
-            return AlarmDeliveryMode.BLOCKED_NO_PERMISSION
+            return FallbackDispatchResult(AlarmDeliveryMode.BLOCKED_NO_PERMISSION, enqueuedOutbox = false)
         }
 
         // Persist ALERT_STARTING BEFORE calling notificationManager.notify(...).
@@ -991,18 +1138,21 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
         val posted = presenter.postAudibleFallbackNotification(state)
         if (!posted) {
             // Failed notify: keep ALERT_STARTING (ambiguous), never fabricate ALERT_DISPATCHED.
-            return AlarmDeliveryMode.BLOCKED_NO_PERMISSION
+            return FallbackDispatchResult(AlarmDeliveryMode.BLOCKED_NO_PERMISSION, enqueuedOutbox = false)
         }
 
         val dispatchMs = clock.instant().toEpochMilli()
-        commitAlertDispatchedAtomically(
+        val enqueuedOutbox = commitAlertDispatchedAtomically(
             alarm = alarm,
             instance = instance,
             deliveryMode = AlarmDeliveryMode.FALLBACK_AUDIBLE_NOTIFICATION,
             dispatchEpochMs = dispatchMs,
             deviceId = deviceId,
         )
-        return AlarmDeliveryMode.FALLBACK_AUDIBLE_NOTIFICATION
+        return FallbackDispatchResult(
+            deliveryMode = AlarmDeliveryMode.FALLBACK_AUDIBLE_NOTIFICATION,
+            enqueuedOutbox = enqueuedOutbox,
+        )
     }
 
     private suspend fun commitAlertDispatchedAtomically(
@@ -1011,7 +1161,7 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
         deliveryMode: AlarmDeliveryMode,
         dispatchEpochMs: Long,
         deviceId: String?,
-    ) {
+    ): Boolean {
         val canonicalPrimaryTriggeredAt = alarm.primaryTriggeredAtEpochMs ?: dispatchEpochMs
         var enqueuedTriggered = false
 
@@ -1048,17 +1198,45 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
             }
         }
 
-        if (enqueuedTriggered) {
-            syncScheduler.enqueueOutboxFlush()
+        return enqueuedTriggered
+    }
+
+    private suspend fun dispatchPostLockSyncAction(action: PostLockSyncAction?) {
+        if (action == null) return
+        if (!canScheduleForOwner(action.ownerUserId)) return
+        when (action) {
+            is PostLockSyncAction.OutboxFlush ->
+                syncScheduler.enqueueOutboxFlushForUser(ownerUserId = action.ownerUserId)
+            is PostLockSyncAction.ReconcileAndFlush ->
+                syncScheduler.enqueueReconcileAndFlushForUser(
+                    ownerUserId = action.ownerUserId,
+                    triggerReason = action.triggerReason,
+                )
+            is PostLockSyncAction.ConfirmationWindowCheck ->
+                syncScheduler.enqueueConfirmationWindowCheckForUser(
+                    ownerUserId = action.ownerUserId,
+                    alarmId = action.alarmId,
+                    deadlineEpochMs = action.deadlineEpochMs,
+                    nowEpochMs = action.nowEpochMs,
+                )
         }
     }
 
     suspend fun isRemoteAlarm(alarmId: String): Boolean =
         localAlarmDao.getAlarm(alarmId)?.alarmType == AlarmType.REMOTE.name
 
+    private fun canScheduleForOwner(ownerUserId: String): Boolean {
+        if (accountTransitionBarrier.isCleanupPending()) return false
+        if (!isOwnerActive(ownerUserId)) return false
+        if (deviceIdentityStore.getRevokedStateForUser(ownerUserId) != null) return false
+        return deviceIdentityStore.getForUser(ownerUserId) != null
+    }
+
     private fun isOwnerActive(ownerUserId: String): Boolean {
-        val activeUserId = accountTransitionBarrier.lastActiveUserId() ?: return false
-        return activeUserId == ownerUserId
+        val normalized = ownerUserId.trim()
+        if (normalized.isEmpty()) return false
+        val activeUserId = accountTransitionBarrier.lastActiveUserId()?.trim() ?: return false
+        return activeUserId.equals(normalized, ignoreCase = true)
     }
 
     private fun cancelNonDispatchedRingingInstance(

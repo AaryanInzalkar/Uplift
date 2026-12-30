@@ -85,12 +85,24 @@ class RemoteAlarmReconciler @Inject constructor(
     private val appConfig: AppConfig,
 ) {
 
-    suspend fun reconcileForCurrentUser(): RemoteReconcileOutcome {
+    suspend fun reconcileForCurrentUser(
+        expectedOwnerUserId: String? = null,
+    ): RemoteReconcileOutcome {
         if (accountTransitionBarrier.isCleanupPending()) {
             return RemoteReconcileOutcome.SkippedUnauthenticated
         }
+        val normalizedExpectedOwner = expectedOwnerUserId?.let { raw ->
+            val trimmed = raw.trim()
+            if (!RemoteApiValidators.isValidUuid(trimmed)) {
+                return RemoteReconcileOutcome.SkippedUnauthenticated
+            }
+            trimmed
+        }
         val userId = authRepository.currentUserIdOrNull()?.trim()?.takeIf { it.isNotEmpty() }
             ?: return RemoteReconcileOutcome.SkippedUnauthenticated
+        if (normalizedExpectedOwner != null && !userId.equals(normalizedExpectedOwner, ignoreCase = true)) {
+            return RemoteReconcileOutcome.SkippedUnauthenticated
+        }
         if (accountTransitionBarrier.lastActiveUserId()?.trim()?.equals(userId, ignoreCase = true) != true) {
             return RemoteReconcileOutcome.SkippedUnauthenticated
         }
@@ -114,6 +126,7 @@ class RemoteAlarmReconciler @Inject constructor(
         var enqueuedOutboxCount = 0
         var activeRingingAlarmId: String? = null
         var exactRevokedDisarmedCount = 0
+        val pendingConfirmWindowChecks = mutableListOf<ConfirmationWindowSchedule>()
         val exactGranted = permissionChecker.canScheduleExactAlarms()
 
         for (chunk in chunks) {
@@ -237,6 +250,7 @@ class RemoteAlarmReconciler @Inject constructor(
                 )
                 totalProcessed++
                 enqueuedOutboxCount += result.enqueuedOutbox
+                result.confirmationWindowCheck?.let { pendingConfirmWindowChecks.add(it) }
                 if (result.stoppedActiveOutput) {
                     activeRingingAlarmId = resolution.alarmId
                 }
@@ -259,8 +273,19 @@ class RemoteAlarmReconciler @Inject constructor(
                 }
             }
         }
+        if (pendingConfirmWindowChecks.isNotEmpty() && isFenceIntact(userId, expectedGeneration, activeDeviceId)) {
+            for (check in pendingConfirmWindowChecks) {
+                if (!isFenceIntact(userId, expectedGeneration, activeDeviceId)) break
+                syncScheduler.enqueueConfirmationWindowCheckForUser(
+                    ownerUserId = userId,
+                    alarmId = check.alarmId,
+                    deadlineEpochMs = check.deadlineEpochMs,
+                    nowEpochMs = check.nowEpochMs,
+                )
+            }
+        }
         if (enqueuedOutboxCount > 0 && isFenceIntact(userId, expectedGeneration, activeDeviceId)) {
-            syncScheduler.enqueueOutboxFlush()
+            syncScheduler.enqueueOutboxFlushForUser(ownerUserId = userId)
         }
         return RemoteReconcileOutcome.Success(
             processedCount = totalProcessed,
@@ -622,13 +647,13 @@ class RemoteAlarmReconciler @Inject constructor(
                         requiresReconcileBeforeRing = false,
                     )
                     localAlarmDao.upsertAlarm(LocalAlarmEntity.fromDomain(synced))
-                    lifecycleDelegate.handleRemoteTriggerLocked(
+                    val triggerResult = lifecycleDelegate.handleRemoteTriggerLockedDeferred(
                         token = token,
                         alarmId = alarmId,
                         kind = AlarmInstanceKind.PRIMARY,
                         priorSnoozeCount = 0,
                     )
-                    ApplyAlarmResult()
+                    ApplyAlarmResult(enqueuedOutbox = if (triggerResult.enqueuedOutbox) 1 else 0)
                 } else {
                     // Past grace window without local dispatch; wait for server expiry refinement.
                     schedulerGate.cancelAllRemoteSlotsLocked(token, alarmId, baseAlarm.alarmRequestCode)
@@ -878,14 +903,17 @@ class RemoteAlarmReconciler @Inject constructor(
                             enqueued += windowOutcome.enqueuedOutbox
                         }
                     }
-                    windowOutcome.rescheduleDeadlineMs?.let { deadline ->
-                        syncScheduler.enqueueConfirmationWindowCheck(
+                    val confirmCheck = windowOutcome.rescheduleDeadlineMs?.let { deadline ->
+                        ConfirmationWindowSchedule(
                             alarmId = alarmId,
                             deadlineEpochMs = deadline,
                             nowEpochMs = windowOutcome.rescheduleNowMs ?: nowMs,
                         )
                     }
-                    return@withAlarmLock ApplyAlarmResult(enqueuedOutbox = enqueued)
+                    return@withAlarmLock ApplyAlarmResult(
+                        enqueuedOutbox = enqueued,
+                        confirmationWindowCheck = confirmCheck,
+                    )
                 }
 
                 // Special case 2: server still `triggered` -> reconcile-first delayed confirmation-window check.
@@ -907,14 +935,17 @@ class RemoteAlarmReconciler @Inject constructor(
                             serverNowMs = serverNowMs,
                         )
                     }
-                    windowOutcome.rescheduleDeadlineMs?.let { deadline ->
-                        syncScheduler.enqueueConfirmationWindowCheck(
+                    val confirmCheck = windowOutcome.rescheduleDeadlineMs?.let { deadline ->
+                        ConfirmationWindowSchedule(
                             alarmId = alarmId,
                             deadlineEpochMs = deadline,
                             nowEpochMs = windowOutcome.rescheduleNowMs ?: nowMs,
                         )
                     }
-                    return@withAlarmLock ApplyAlarmResult(enqueuedOutbox = windowOutcome.enqueuedOutbox)
+                    return@withAlarmLock ApplyAlarmResult(
+                        enqueuedOutbox = windowOutcome.enqueuedOutbox,
+                        confirmationWindowCheck = confirmCheck,
+                    )
                 }
 
                 // All other terminal server statuses.
@@ -1207,10 +1238,17 @@ class RemoteAlarmReconciler @Inject constructor(
             error == AppError.RateLimited ||
             error is AppError.Unknown
 
+    private data class ConfirmationWindowSchedule(
+        val alarmId: String,
+        val deadlineEpochMs: Long,
+        val nowEpochMs: Long,
+    )
+
     private data class ApplyAlarmResult(
         val enqueuedOutbox: Int = 0,
         val stoppedActiveOutput: Boolean = false,
         val disarmedExactMissing: Boolean = false,
+        val confirmationWindowCheck: ConfirmationWindowSchedule? = null,
     )
 
     private data class WindowCheckOutcome(

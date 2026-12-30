@@ -1,6 +1,8 @@
 package com.uplift.app.core.security
 
+import com.uplift.app.platform.alarm.remote.RecipientWorkManagerClient
 import com.uplift.app.platform.alarm.remote.SenderRefreshWorkManagerClient
+import com.uplift.app.platform.alarm.remote.WorkManagerRemoteAlarmSyncScheduler
 import com.uplift.app.platform.alarm.remote.WorkManagerSenderAlarmRefreshScheduler
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequest
@@ -616,5 +618,100 @@ class AccountTransitionBarrierTest {
         assertEquals("ok-suspend", barrier.withCleanAccountFenceSuspend(upper, gen) { "ok-suspend" })
         assertNull(barrier.withCleanAccountFence(other, gen) { "nope" })
         assertNull(barrier.withCleanAccountFenceSuspend(other, gen) { "nope" })
+    }
+
+    @Test
+    fun recipientWorkCleanup_cancelsOnlyOutgoingAccountBeforeRoomWipe_andHandlesFailureAndTimeout() = runTest {
+        val userA = "11111111-1111-4111-8111-111111111111"
+        val userB = "22222222-2222-4222-8222-222222222222"
+
+        class RecordingRecipientClient(
+            private val failCancel: Boolean = false,
+            private val stallForever: Boolean = false,
+        ) : RecipientWorkManagerClient {
+            val cancelledTags = mutableListOf<String>()
+            override suspend fun getUniqueWorkStates(uniqueWorkName: String) = emptyList<WorkInfo.State>()
+            override suspend fun enqueueUniqueWork(
+                uniqueWorkName: String,
+                policy: ExistingWorkPolicy,
+                request: OneTimeWorkRequest,
+            ) = Unit
+            override suspend fun cancelAllWorkByTag(tag: String) {
+                cancelledTags += tag
+                if (stallForever) CompletableDeferred<Unit>().await()
+                if (failCancel) throw IllegalStateException("WorkManager unavailable")
+            }
+        }
+
+        // 1. Account switch A -> B cancels ONLY account:userA before CLEAR_ROOM_DB (never userB), even on failure.
+        val switchStore = InMemoryBarrierStore(lastActiveUserId = userA)
+        val switchClient = RecordingRecipientClient(failCancel = true)
+        val switchScheduler = WorkManagerRemoteAlarmSyncScheduler(switchClient)
+        val events = mutableListOf<String>()
+        val switchBarrier = AccountTransitionBarrier(
+            stateStore = switchStore,
+            stageRunners = AccountCleanupStage.entries.associateWith { stage ->
+                {
+                    events += stage.name
+                    if (stage == AccountCleanupStage.CANCEL_LOCAL_ALARMS) {
+                        events += "CANCEL_RECIPIENT_WORK"
+                        switchScheduler.cancelRecipientSyncWorkBestEffort(switchStore.lastActiveUserId)
+                    }
+                }
+            },
+        )
+        assertEquals(BarrierResult.Clean, switchBarrier.ensureReadyForAccount(userB))
+        assertEquals(listOf("account:$userA"), switchClient.cancelledTags)
+        assertTrue(events.indexOf("CANCEL_RECIPIENT_WORK") < events.indexOf(AccountCleanupStage.CLEAR_ROOM_DB.name))
+
+        // 2. Stalling WorkManager cancellation hits bounded timeout without blocking logout cleanup.
+        val timeoutStore = InMemoryBarrierStore(lastActiveUserId = userA)
+        val timeoutClient = RecordingRecipientClient(stallForever = true)
+        val timeoutScheduler = WorkManagerRemoteAlarmSyncScheduler(timeoutClient, cleanupTimeoutMs = 50L)
+        val timeoutBarrier = AccountTransitionBarrier(
+            stateStore = timeoutStore,
+            stageRunners = AccountCleanupStage.entries.associateWith { stage ->
+                {
+                    if (stage == AccountCleanupStage.CANCEL_LOCAL_ALARMS) {
+                        timeoutScheduler.cancelRecipientSyncWorkBestEffort(timeoutStore.lastActiveUserId)
+                    }
+                }
+            },
+        )
+        assertEquals(BarrierResult.Clean, timeoutBarrier.beginLogoutAndCleanup {})
+        assertEquals(listOf("account:$userA"), timeoutClient.cancelledTags)
+
+        // 3. Dirty startup recovery with null lastActiveUserId falls back to recipient component tags.
+        val nullStore = InMemoryBarrierStore(isCleanupInProgress = true, lastActiveUserId = null)
+        val nullClient = RecordingRecipientClient()
+        val nullScheduler = WorkManagerRemoteAlarmSyncScheduler(nullClient)
+        val nullBarrier = AccountTransitionBarrier(
+            stateStore = nullStore,
+            stageRunners = AccountCleanupStage.entries.associateWith { stage ->
+                {
+                    if (stage == AccountCleanupStage.CANCEL_LOCAL_ALARMS) {
+                        nullScheduler.cancelRecipientSyncWorkBestEffort(nullStore.lastActiveUserId)
+                    }
+                }
+            },
+        )
+        assertEquals(BarrierResult.Clean, nullBarrier.recoverIfDirtyOnStartup())
+        assertEquals(
+            listOf(
+                WorkManagerRemoteAlarmSyncScheduler.TAG_REMOTE_ALARM_SYNC,
+                WorkManagerRemoteAlarmSyncScheduler.TAG_REMOTE_ALARM_OUTBOX,
+                WorkManagerRemoteAlarmSyncScheduler.TAG_REMOTE_CONFIRM_WINDOW,
+            ),
+            nullClient.cancelledTags,
+        )
+
+        // 4. Blank and malformed non-null lastActiveUserId fail closed with ZERO global tag cancellations.
+        for (badOwner in listOf("", "   ", "user-a", "not-a-uuid")) {
+            val badStore = InMemoryBarrierStore(isCleanupInProgress = true, lastActiveUserId = badOwner)
+            val badClient = RecordingRecipientClient()
+            val badScheduler = WorkManagerRemoteAlarmSyncScheduler(badClient)
+            badScheduler.cancelRecipientSyncWorkBestEffort(badStore.lastActiveUserId)
+            assertTrue("Expected zero cancellations for bad owner '$badOwner'", badClient.cancelledTags.isEmpty())
+        }
     }
 }

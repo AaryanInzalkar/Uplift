@@ -29,6 +29,7 @@ import com.uplift.app.domain.repository.CircleRepository
 import com.uplift.app.platform.alarm.AlarmAccountCleanupHook
 import com.uplift.app.platform.alarm.RemoteAlarmStateLockManager
 import com.uplift.app.platform.alarm.remote.AccountWorkCleanupHook
+import com.uplift.app.platform.alarm.remote.RemoteAlarmSyncScheduler
 import dagger.Binds
 import dagger.Module
 import dagger.Provides
@@ -104,6 +105,7 @@ object SecurityModule {
         alarmCleanupHookProvider: Provider<AlarmAccountCleanupHook>,
         accountWorkCleanupHookProvider: Provider<AccountWorkCleanupHook>,
         deviceTokenRotationSchedulerProvider: Provider<DeviceTokenRotationScheduler>,
+        remoteAlarmSyncSchedulerProvider: Provider<RemoteAlarmSyncScheduler>,
         remoteAlarmStateLockManager: RemoteAlarmStateLockManager,
         deviceIdentityStore: DeviceIdentityStore,
         database: UpliftDatabase,
@@ -128,12 +130,16 @@ object SecurityModule {
                 // Cancel AlarmManager PendingIntents, active ringing, and alarm notifications
                 // BEFORE wiping Room so no previous-account alarms survive logout/account switch.
                 alarmCleanupHookProvider.get().cancelAllAlarmsAndRinging()
-                // Best-effort bounded cancellation of sender refresh and token-rotation
-                // WorkManager work strictly outside withExclusiveCleanupLock and before CLEAR_ROOM_DB.
+                // Best-effort bounded cancellation of sender refresh, token-rotation, and
+                // recipient sync/outbox/confirmation-window WorkManager work strictly outside
+                // withExclusiveCleanupLock and before CLEAR_ROOM_DB.
+                val lastActiveUserId = barrierStateStore.lastActiveUserId
                 accountWorkCleanupHookProvider.get()
-                    .cancelSenderRefreshWorkBestEffort(barrierStateStore.lastActiveUserId)
+                    .cancelSenderRefreshWorkBestEffort(lastActiveUserId)
                 deviceTokenRotationSchedulerProvider.get()
-                    .cancelTokenRotationWorkBestEffort(barrierStateStore.lastActiveUserId)
+                    .cancelTokenRotationWorkBestEffort(lastActiveUserId)
+                remoteAlarmSyncSchedulerProvider.get()
+                    .cancelRecipientSyncWorkBestEffort(lastActiveUserId)
             },
             AccountCleanupStage.CLEAR_ROOM_DB to {
                 withContext(Dispatchers.IO) {

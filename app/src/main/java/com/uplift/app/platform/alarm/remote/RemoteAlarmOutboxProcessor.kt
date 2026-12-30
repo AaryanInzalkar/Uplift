@@ -11,6 +11,7 @@ import com.uplift.app.data.local.db.entity.RemoteAlarmOutboxEntity
 import com.uplift.app.data.local.db.entity.RemoteOutboxActionType
 import com.uplift.app.data.local.db.entity.RemoteOutboxStatus
 import com.uplift.app.data.remote.api.AlarmDeviceSyncApi
+import com.uplift.app.data.remote.api.RemoteApiValidators
 import com.uplift.app.data.remote.dto.ConfirmCancelledRequestDto
 import com.uplift.app.data.remote.dto.ConfirmMigrationReleaseRequestDto
 import com.uplift.app.data.remote.dto.ConfirmScheduledRequestDto
@@ -77,164 +78,208 @@ class RemoteAlarmOutboxProcessor @Inject constructor(
 
     private val flushMutex = Mutex()
 
-    suspend fun flushDueItems(): OutboxFlushSummary = flushMutex.withLock {
-        if (accountTransitionBarrier.isCleanupPending()) return@withLock OutboxFlushSummary(pausedAuth = true)
-        val userId = authRepository.currentUserIdOrNull()?.trim()?.takeIf { it.isNotEmpty() }
-            ?: return@withLock OutboxFlushSummary(pausedAuth = true)
-        if (accountTransitionBarrier.lastActiveUserId()?.trim()?.equals(userId, ignoreCase = true) != true) {
-            return@withLock OutboxFlushSummary(pausedAuth = true)
-        }
-        val expectedGeneration = accountTransitionBarrier.currentTransitionGeneration()
-        if (deviceIdentityStore.getRevokedStateForUser(userId) != null) {
-            return@withLock OutboxFlushSummary(pausedAuth = true)
-        }
-        val deviceIdentity = deviceIdentityStore.getForUser(userId)
-            ?: return@withLock OutboxFlushSummary(pausedAuth = true)
-
-        val nowMs = clock.instant().toEpochMilli()
-        // Reclaim any orphaned IN_FLIGHT rows under both flushMutex (prevents active worker
-        // clobbering) and cleanupGate shared lock (prevents racing CLEAR_ROOM_DB).
-        val reclaimAllowed = lockManager.withAlarmLock("outbox_reclaim:$userId") {
-            if (!isFenceIntact(userId, expectedGeneration, deviceIdentity.deviceId)) {
-                return@withAlarmLock false
-            }
-            outboxDao.resetAllInFlightToPending(userId, nowMs)
-            true
-        }
-        if (!reclaimAllowed) return@withLock OutboxFlushSummary(pausedAuth = true)
-
-        val dueItems = outboxDao.getDueItems(userId, nowMs, limit = MAX_BATCH_SIZE)
-            .sortedWith(
-                compareBy<RemoteAlarmOutboxEntity>(
-                    { actionPriority(it.actionType) },
-                    { it.createdAtEpochMs },
-                ),
-            )
-
-        var succeeded = 0
-        var failedTransient = 0
-        var failedPermanent = 0
-        var pausedAuth = false
-        var requiresFollowUpReconcile = false
-        var sessionBindingAttempted = false
-
-        for (item in dueItems) {
-            if (!isFenceIntact(userId, expectedGeneration, deviceIdentity.deviceId)) {
-                pausedAuth = true
-                break
-            }
-
-            // Step A: Claim IN_FLIGHT under per-alarm lock + Room transaction.
-            val claimed = lockManager.withAlarmLock(item.alarmId) {
-                transactionRunner.runInTransaction {
-                    if (!isFenceIntact(userId, expectedGeneration, deviceIdentity.deviceId)) {
-                        return@runInTransaction false
-                    }
-                    val fresh = outboxDao.getByDedupKey(userId, item.dedupKey) ?: return@runInTransaction false
-                    if (fresh.status != RemoteOutboxStatus.PENDING.name) return@runInTransaction false
-                    outboxDao.updateAttemptState(
-                        id = fresh.id,
-                        status = RemoteOutboxStatus.IN_FLIGHT.name,
-                        attemptCount = fresh.attemptCount,
-                        nextAttemptAtEpochMs = fresh.nextAttemptAtEpochMs,
-                        lastErrorCode = fresh.lastErrorCode,
-                        updatedAtEpochMs = clock.instant().toEpochMilli(),
-                    )
-                    true
+    suspend fun flushDueItems(
+        expectedOwnerUserId: String? = null,
+    ): OutboxFlushSummary {
+        var delayedSchedule: Triple<String, Long, Pair<Long, String>>? = null
+        val summary = flushMutex.withLock {
+            if (accountTransitionBarrier.isCleanupPending()) return@withLock OutboxFlushSummary(pausedAuth = true)
+            val normalizedExpectedOwner = expectedOwnerUserId?.let { raw ->
+                val trimmed = raw.trim()
+                if (!RemoteApiValidators.isValidUuid(trimmed)) {
+                    return@withLock OutboxFlushSummary(pausedAuth = true)
                 }
+                trimmed
             }
-            if (!claimed) continue
-
-            // Step B: Execute network call strictly OUTSIDE alarm lock and Room transaction.
-            var dispatchResult = dispatchItem(item)
-            var afterMs = clock.instant().toEpochMilli()
-
-            // Handle session-binding-required with at most one controlled binding attempt per pass.
-            if (dispatchResult is DispatchOutcome.SessionBindingRequired) {
-                var transientBindingFailure = false
-                if (!sessionBindingAttempted && isFenceIntact(userId, expectedGeneration, deviceIdentity.deviceId)) {
-                    sessionBindingAttempted = true
-                    when (val bindResult = deviceRepository.attemptSingleSessionBinding(userId, deviceIdentity.deviceId)) {
-                        is AppResult.Success -> {
-                            if (isAccountSessionIntact(userId, expectedGeneration) &&
-                                bindResult.data.deviceId.equals(deviceIdentity.deviceId, ignoreCase = true) &&
-                                deviceIdentityStore.getForUser(userId)?.deviceId
-                                    ?.equals(deviceIdentity.deviceId, ignoreCase = true) == true
-                            ) {
-                                dispatchResult = dispatchItem(item)
-                                afterMs = clock.instant().toEpochMilli()
-                            } else {
-                                requiresFollowUpReconcile = true
-                            }
-                        }
-                        is AppResult.Failure -> {
-                            when {
-                                bindResult.error == AppError.DeviceRevokedOrInvalid -> {
-                                    dispatchResult = DispatchOutcome.DeviceRevoked
-                                }
-                                isTransientBindingError(bindResult.error) -> {
-                                    transientBindingFailure = true
-                                }
-                            }
-                        }
-                    }
-                }
-                if (dispatchResult is DispatchOutcome.SessionBindingRequired) {
-                    if (transientBindingFailure) {
-                        val nextAttempt = item.attemptCount + 1
-                        val delayMs = computeBackoffMs(nextAttempt)
-                        lockManager.withAlarmLock(item.alarmId) {
-                            if (!isAccountSessionIntact(userId, expectedGeneration)) {
-                                return@withAlarmLock
-                            }
-                            outboxDao.updateAttemptState(
-                                id = item.id,
-                                status = RemoteOutboxStatus.PENDING.name,
-                                attemptCount = nextAttempt,
-                                nextAttemptAtEpochMs = afterMs + delayMs,
-                                lastErrorCode = "SESSION_BINDING_TRANSIENT",
-                                updatedAtEpochMs = afterMs,
-                            )
-                        }
-                        failedTransient++
-                        break
-                    } else {
-                        lockManager.withAlarmLock(item.alarmId) {
-                            if (!isAccountSessionIntact(userId, expectedGeneration)) {
-                                return@withAlarmLock
-                            }
-                            outboxDao.updateAttemptState(
-                                id = item.id,
-                                status = RemoteOutboxStatus.PENDING.name,
-                                attemptCount = item.attemptCount,
-                                nextAttemptAtEpochMs = afterMs,
-                                lastErrorCode = "DEVICE_SESSION_BINDING_REQUIRED",
-                                updatedAtEpochMs = afterMs,
-                            )
-                        }
-                        pausedAuth = true
-                        break
-                    }
-                }
+            val userId = authRepository.currentUserIdOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return@withLock OutboxFlushSummary(pausedAuth = true)
+            if (normalizedExpectedOwner != null && !userId.equals(normalizedExpectedOwner, ignoreCase = true)) {
+                return@withLock OutboxFlushSummary(pausedAuth = true)
             }
+            if (accountTransitionBarrier.lastActiveUserId()?.trim()?.equals(userId, ignoreCase = true) != true) {
+                return@withLock OutboxFlushSummary(pausedAuth = true)
+            }
+            val expectedGeneration = accountTransitionBarrier.currentTransitionGeneration()
+            if (deviceIdentityStore.getRevokedStateForUser(userId) != null) {
+                return@withLock OutboxFlushSummary(pausedAuth = true)
+            }
+            val deviceIdentity = deviceIdentityStore.getForUser(userId)
+                ?: return@withLock OutboxFlushSummary(pausedAuth = true)
 
-            // Handle device-revoked outside alarm lock to preserve lock ordering.
-            if (dispatchResult is DispatchOutcome.DeviceRevoked) {
-                lockManager.withAlarmLock(item.alarmId) { token ->
-                    if (!isRevokedCleanupFenceIntact(userId, expectedGeneration, deviceIdentity.deviceId)) {
-                        return@withAlarmLock
-                    }
+            val nowMs = clock.instant().toEpochMilli()
+            // Reclaim any orphaned IN_FLIGHT rows under both flushMutex (prevents active worker
+            // clobbering) and cleanupGate shared lock (prevents racing CLEAR_ROOM_DB).
+            val reclaimAllowed = lockManager.withAlarmLock("outbox_reclaim:$userId") {
+                if (!isFenceIntact(userId, expectedGeneration, deviceIdentity.deviceId)) {
+                    return@withAlarmLock false
+                }
+                outboxDao.resetAllInFlightToPending(userId, nowMs)
+                true
+            }
+            if (!reclaimAllowed) return@withLock OutboxFlushSummary(pausedAuth = true)
+
+            val dueItems = outboxDao.getDueItems(userId, nowMs, limit = MAX_BATCH_SIZE)
+                .sortedWith(
+                    compareBy<RemoteAlarmOutboxEntity>(
+                        { actionPriority(it.actionType) },
+                        { it.createdAtEpochMs },
+                    ),
+                )
+
+            var succeeded = 0
+            var failedTransient = 0
+            var failedPermanent = 0
+            var pausedAuth = false
+            var requiresFollowUpReconcile = false
+            var sessionBindingAttempted = false
+
+            for (item in dueItems) {
+                if (!isFenceIntact(userId, expectedGeneration, deviceIdentity.deviceId)) {
+                    pausedAuth = true
+                    break
+                }
+
+                // Step A: Claim IN_FLIGHT under per-alarm lock + Room transaction.
+                val claimed = lockManager.withAlarmLock(item.alarmId) {
                     transactionRunner.runInTransaction {
+                        if (!isFenceIntact(userId, expectedGeneration, deviceIdentity.deviceId)) {
+                            return@runInTransaction false
+                        }
+                        val fresh = outboxDao.getByDedupKey(userId, item.dedupKey) ?: return@runInTransaction false
+                        if (fresh.status != RemoteOutboxStatus.PENDING.name) return@runInTransaction false
                         outboxDao.updateAttemptState(
-                            id = item.id,
-                            status = RemoteOutboxStatus.TERMINAL_FAILED.name,
-                            attemptCount = item.attemptCount + 1,
-                            nextAttemptAtEpochMs = afterMs,
-                            lastErrorCode = "DEVICE_REVOKED_OR_INVALID",
-                            updatedAtEpochMs = afterMs,
+                            id = fresh.id,
+                            status = RemoteOutboxStatus.IN_FLIGHT.name,
+                            attemptCount = fresh.attemptCount,
+                            nextAttemptAtEpochMs = fresh.nextAttemptAtEpochMs,
+                            lastErrorCode = fresh.lastErrorCode,
+                            updatedAtEpochMs = clock.instant().toEpochMilli(),
                         )
+                        true
+                    }
+                }
+                if (!claimed) continue
+
+                // Step B: Execute network call strictly OUTSIDE alarm lock and Room transaction.
+                var dispatchResult = dispatchItem(item)
+                var afterMs = clock.instant().toEpochMilli()
+
+                // Handle session-binding-required with at most one controlled binding attempt per pass.
+                if (dispatchResult is DispatchOutcome.SessionBindingRequired) {
+                    var transientBindingFailure = false
+                    if (!sessionBindingAttempted && isFenceIntact(userId, expectedGeneration, deviceIdentity.deviceId)) {
+                        sessionBindingAttempted = true
+                        when (val bindResult = deviceRepository.attemptSingleSessionBinding(userId, deviceIdentity.deviceId)) {
+                            is AppResult.Success -> {
+                                if (isAccountSessionIntact(userId, expectedGeneration) &&
+                                    bindResult.data.deviceId.equals(deviceIdentity.deviceId, ignoreCase = true) &&
+                                    deviceIdentityStore.getForUser(userId)?.deviceId
+                                        ?.equals(deviceIdentity.deviceId, ignoreCase = true) == true
+                                ) {
+                                    dispatchResult = dispatchItem(item)
+                                    afterMs = clock.instant().toEpochMilli()
+                                } else {
+                                    requiresFollowUpReconcile = true
+                                }
+                            }
+                            is AppResult.Failure -> {
+                                when {
+                                    bindResult.error == AppError.DeviceRevokedOrInvalid -> {
+                                        dispatchResult = DispatchOutcome.DeviceRevoked
+                                    }
+                                    isTransientBindingError(bindResult.error) -> {
+                                        transientBindingFailure = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (dispatchResult is DispatchOutcome.SessionBindingRequired) {
+                        if (transientBindingFailure) {
+                            val nextAttempt = item.attemptCount + 1
+                            val delayMs = computeBackoffMs(nextAttempt)
+                            lockManager.withAlarmLock(item.alarmId) {
+                                if (!isAccountSessionIntact(userId, expectedGeneration)) {
+                                    return@withAlarmLock
+                                }
+                                outboxDao.updateAttemptState(
+                                    id = item.id,
+                                    status = RemoteOutboxStatus.PENDING.name,
+                                    attemptCount = nextAttempt,
+                                    nextAttemptAtEpochMs = afterMs + delayMs,
+                                    lastErrorCode = "SESSION_BINDING_TRANSIENT",
+                                    updatedAtEpochMs = afterMs,
+                                )
+                            }
+                            failedTransient++
+                            break
+                        } else {
+                            lockManager.withAlarmLock(item.alarmId) {
+                                if (!isAccountSessionIntact(userId, expectedGeneration)) {
+                                    return@withAlarmLock
+                                }
+                                outboxDao.updateAttemptState(
+                                    id = item.id,
+                                    status = RemoteOutboxStatus.PENDING.name,
+                                    attemptCount = item.attemptCount,
+                                    nextAttemptAtEpochMs = afterMs,
+                                    lastErrorCode = "DEVICE_SESSION_BINDING_REQUIRED",
+                                    updatedAtEpochMs = afterMs,
+                                )
+                            }
+                            pausedAuth = true
+                            break
+                        }
+                    }
+                }
+
+                // Handle device-revoked outside alarm lock to preserve lock ordering.
+                if (dispatchResult is DispatchOutcome.DeviceRevoked) {
+                    lockManager.withAlarmLock(item.alarmId) { token ->
+                        if (!isRevokedCleanupFenceIntact(userId, expectedGeneration, deviceIdentity.deviceId)) {
+                            return@withAlarmLock
+                        }
+                        transactionRunner.runInTransaction {
+                            outboxDao.updateAttemptState(
+                                id = item.id,
+                                status = RemoteOutboxStatus.TERMINAL_FAILED.name,
+                                attemptCount = item.attemptCount + 1,
+                                nextAttemptAtEpochMs = afterMs,
+                                lastErrorCode = "DEVICE_REVOKED_OR_INVALID",
+                                updatedAtEpochMs = afterMs,
+                            )
+                            localAlarmDao.getAlarm(item.alarmId)?.toDomain()?.let { alarm ->
+                                if (alarm.primaryTriggeredAtEpochMs == null) {
+                                    localAlarmDao.upsertAlarm(
+                                        LocalAlarmEntity.fromDomain(
+                                            alarm.copy(
+                                                enabled = false,
+                                                nextTriggerAtEpochMs = null,
+                                                requiresReconcileBeforeRing = true,
+                                                updatedAtEpochMs = afterMs,
+                                            ),
+                                        ),
+                                    )
+                                }
+                            }
+                        }
                         localAlarmDao.getAlarm(item.alarmId)?.toDomain()?.let { alarm ->
                             if (alarm.primaryTriggeredAtEpochMs == null) {
+                                schedulerGate.cancelAllRemoteSlotsLocked(token, alarm.id, alarm.alarmRequestCode)
+                            }
+                        }
+                    }
+                    // Disarm all other non-triggered remote alarms for this revoked device/account.
+                    val otherAlarmIds = localAlarmDao.getReconcilableRemoteAlarmIdsForUser(userId)
+                        .filter { it != item.alarmId }
+                    for (otherAlarmId in otherAlarmIds) {
+                        lockManager.withAlarmLock(otherAlarmId) { token ->
+                            if (!isRevokedCleanupFenceIntact(userId, expectedGeneration, deviceIdentity.deviceId)) {
+                                return@withAlarmLock
+                            }
+                            val alarm = localAlarmDao.getAlarm(otherAlarmId)?.toDomain() ?: return@withAlarmLock
+                            if (alarm.primaryTriggeredAtEpochMs == null) {
+                                schedulerGate.cancelAllRemoteSlotsLocked(token, alarm.id, alarm.alarmRequestCode)
                                 localAlarmDao.upsertAlarm(
                                     LocalAlarmEntity.fromDomain(
                                         alarm.copy(
@@ -248,80 +293,63 @@ class RemoteAlarmOutboxProcessor @Inject constructor(
                             }
                         }
                     }
-                    localAlarmDao.getAlarm(item.alarmId)?.toDomain()?.let { alarm ->
-                        if (alarm.primaryTriggeredAtEpochMs == null) {
-                            schedulerGate.cancelAllRemoteSlotsLocked(token, alarm.id, alarm.alarmRequestCode)
-                        }
+                    if (isRevokedCleanupFenceIntact(userId, expectedGeneration, deviceIdentity.deviceId)) {
+                        // Preserve revoked device identity and fail closed; NEVER re-register or enqueue recovery storm.
+                        deviceRepository.handleDeviceRevokedOrInvalid(userId, deviceIdentity.deviceId)
                     }
+                    failedPermanent++
+                    pausedAuth = true
+                    break
                 }
-                // Disarm all other non-triggered remote alarms for this revoked device/account.
-                val otherAlarmIds = localAlarmDao.getReconcilableRemoteAlarmIdsForUser(userId)
-                    .filter { it != item.alarmId }
-                for (otherAlarmId in otherAlarmIds) {
-                    lockManager.withAlarmLock(otherAlarmId) { token ->
-                        if (!isRevokedCleanupFenceIntact(userId, expectedGeneration, deviceIdentity.deviceId)) {
-                            return@withAlarmLock
-                        }
-                        val alarm = localAlarmDao.getAlarm(otherAlarmId)?.toDomain() ?: return@withAlarmLock
-                        if (alarm.primaryTriggeredAtEpochMs == null) {
-                            schedulerGate.cancelAllRemoteSlotsLocked(token, alarm.id, alarm.alarmRequestCode)
-                            localAlarmDao.upsertAlarm(
-                                LocalAlarmEntity.fromDomain(
-                                    alarm.copy(
-                                        enabled = false,
-                                        nextTriggerAtEpochMs = null,
-                                        requiresReconcileBeforeRing = true,
-                                        updatedAtEpochMs = afterMs,
-                                    ),
-                                ),
-                            )
-                        }
-                    }
-                }
-                if (isRevokedCleanupFenceIntact(userId, expectedGeneration, deviceIdentity.deviceId)) {
-                    // Preserve revoked device identity and fail closed; NEVER re-register or enqueue recovery storm.
-                    deviceRepository.handleDeviceRevokedOrInvalid(userId, deviceIdentity.deviceId)
-                }
-                failedPermanent++
-                pausedAuth = true
-                break
-            }
 
-            // Step C: Apply outcome under per-alarm lock + Room transaction after re-checking fences.
-            val outcomeEffect = lockManager.withAlarmLock(item.alarmId) { token ->
-                if (!isFenceIntact(userId, expectedGeneration, deviceIdentity.deviceId)) {
-                    return@withAlarmLock ApplyEffect.FENCE_BROKEN
-                }
-                when (dispatchResult) {
-                    is DispatchOutcome.Succeeded -> {
-                        applySuccessLocked(token, item, dispatchResult, userId, deviceIdentity.deviceId, afterMs)
+                // Step C: Apply outcome under per-alarm lock + Room transaction after re-checking fences.
+                val outcomeEffect = lockManager.withAlarmLock(item.alarmId) { token ->
+                    if (!isFenceIntact(userId, expectedGeneration, deviceIdentity.deviceId)) {
+                        return@withAlarmLock ApplyEffect.FENCE_BROKEN
                     }
-                    is DispatchOutcome.AuthPaused -> {
-                        outboxDao.updateAttemptState(
-                            id = item.id,
-                            status = RemoteOutboxStatus.PENDING.name,
-                            attemptCount = item.attemptCount,
-                            nextAttemptAtEpochMs = afterMs,
-                            lastErrorCode = dispatchResult.code,
-                            updatedAtEpochMs = afterMs,
-                        )
-                        ApplyEffect.PAUSED_AUTH
-                    }
-                    is DispatchOutcome.GraceWindowDeferred -> {
-                        val scheduledAtMs = localAlarmDao.getAlarm(item.alarmId)?.serverScheduledAtEpochMs ?: afterMs
-                        val retryAt = maxOf(afterMs + 60_000L, scheduledAtMs + FIFTEEN_MINUTES_MS + 15_000L)
-                        outboxDao.updateAttemptState(
-                            id = item.id,
-                            status = RemoteOutboxStatus.PENDING.name,
-                            attemptCount = item.attemptCount + 1,
-                            nextAttemptAtEpochMs = retryAt,
-                            lastErrorCode = "GRACE_WINDOW_ACTIVE",
-                            updatedAtEpochMs = afterMs,
-                        )
-                        ApplyEffect.TRANSIENT_FAILURE
-                    }
-                    is DispatchOutcome.WindowClosed -> {
-                        transactionRunner.runInTransaction {
+                    when (dispatchResult) {
+                        is DispatchOutcome.Succeeded -> {
+                            applySuccessLocked(token, item, dispatchResult, userId, deviceIdentity.deviceId, afterMs)
+                        }
+                        is DispatchOutcome.AuthPaused -> {
+                            outboxDao.updateAttemptState(
+                                id = item.id,
+                                status = RemoteOutboxStatus.PENDING.name,
+                                attemptCount = item.attemptCount,
+                                nextAttemptAtEpochMs = afterMs,
+                                lastErrorCode = dispatchResult.code,
+                                updatedAtEpochMs = afterMs,
+                            )
+                            ApplyEffect.PAUSED_AUTH
+                        }
+                        is DispatchOutcome.GraceWindowDeferred -> {
+                            val scheduledAtMs = localAlarmDao.getAlarm(item.alarmId)?.serverScheduledAtEpochMs ?: afterMs
+                            val retryAt = maxOf(afterMs + 60_000L, scheduledAtMs + FIFTEEN_MINUTES_MS + 15_000L)
+                            outboxDao.updateAttemptState(
+                                id = item.id,
+                                status = RemoteOutboxStatus.PENDING.name,
+                                attemptCount = item.attemptCount + 1,
+                                nextAttemptAtEpochMs = retryAt,
+                                lastErrorCode = "GRACE_WINDOW_ACTIVE",
+                                updatedAtEpochMs = afterMs,
+                            )
+                            ApplyEffect.TRANSIENT_FAILURE
+                        }
+                        is DispatchOutcome.WindowClosed -> {
+                            transactionRunner.runInTransaction {
+                                outboxDao.updateAttemptState(
+                                    id = item.id,
+                                    status = RemoteOutboxStatus.TERMINAL_FAILED.name,
+                                    attemptCount = item.attemptCount + 1,
+                                    nextAttemptAtEpochMs = afterMs,
+                                    lastErrorCode = dispatchResult.code,
+                                    updatedAtEpochMs = afterMs,
+                                )
+                                markPrimaryInstanceSyncState(item.alarmId, InstanceServerSyncState.REJECTED_WINDOW_CLOSED)
+                            }
+                            ApplyEffect.PERMANENT_WITH_RECONCILE
+                        }
+                        is DispatchOutcome.PermanentFailure -> {
                             outboxDao.updateAttemptState(
                                 id = item.id,
                                 status = RemoteOutboxStatus.TERMINAL_FAILED.name,
@@ -330,102 +358,111 @@ class RemoteAlarmOutboxProcessor @Inject constructor(
                                 lastErrorCode = dispatchResult.code,
                                 updatedAtEpochMs = afterMs,
                             )
-                            markPrimaryInstanceSyncState(item.alarmId, InstanceServerSyncState.REJECTED_WINDOW_CLOSED)
+                            ApplyEffect.PERMANENT_WITH_RECONCILE
                         }
-                        ApplyEffect.PERMANENT_WITH_RECONCILE
-                    }
-                    is DispatchOutcome.PermanentFailure -> {
-                        outboxDao.updateAttemptState(
-                            id = item.id,
-                            status = RemoteOutboxStatus.TERMINAL_FAILED.name,
-                            attemptCount = item.attemptCount + 1,
-                            nextAttemptAtEpochMs = afterMs,
-                            lastErrorCode = dispatchResult.code,
-                            updatedAtEpochMs = afterMs,
-                        )
-                        ApplyEffect.PERMANENT_WITH_RECONCILE
-                    }
-                    is DispatchOutcome.TransientFailure -> {
-                        val hasLifecycleHorizon = item.actionType in LIFECYCLE_HORIZON_ACTIONS
-                        if (hasLifecycleHorizon && afterMs - item.createdAtEpochMs > MAX_RETRY_HORIZON_MS) {
-                            transactionRunner.runInTransaction {
+                        is DispatchOutcome.TransientFailure -> {
+                            val hasLifecycleHorizon = item.actionType in LIFECYCLE_HORIZON_ACTIONS
+                            if (hasLifecycleHorizon && afterMs - item.createdAtEpochMs > MAX_RETRY_HORIZON_MS) {
+                                transactionRunner.runInTransaction {
+                                    outboxDao.updateAttemptState(
+                                        id = item.id,
+                                        status = RemoteOutboxStatus.TERMINAL_FAILED.name,
+                                        attemptCount = item.attemptCount + 1,
+                                        nextAttemptAtEpochMs = afterMs,
+                                        lastErrorCode = "OFFLINE_WINDOW_EXPIRED",
+                                        updatedAtEpochMs = afterMs,
+                                    )
+                                    if (item.actionType == RemoteOutboxActionType.CONFIRM_WAKEUP.name ||
+                                        item.actionType == RemoteOutboxActionType.REPORT_TRIGGERED.name ||
+                                        item.actionType == RemoteOutboxActionType.REPORT_UNCONFIRMED.name
+                                    ) {
+                                        markPrimaryInstanceSyncState(
+                                            item.alarmId,
+                                            InstanceServerSyncState.REJECTED_WINDOW_CLOSED,
+                                        )
+                                    }
+                                }
+                                ApplyEffect.PERMANENT_WITH_RECONCILE
+                            } else {
+                                val nextAttempt = item.attemptCount + 1
+                                val delayMs = computeBackoffMs(nextAttempt)
                                 outboxDao.updateAttemptState(
                                     id = item.id,
-                                    status = RemoteOutboxStatus.TERMINAL_FAILED.name,
-                                    attemptCount = item.attemptCount + 1,
-                                    nextAttemptAtEpochMs = afterMs,
-                                    lastErrorCode = "OFFLINE_WINDOW_EXPIRED",
+                                    status = RemoteOutboxStatus.PENDING.name,
+                                    attemptCount = nextAttempt,
+                                    nextAttemptAtEpochMs = afterMs + delayMs,
+                                    lastErrorCode = dispatchResult.code,
                                     updatedAtEpochMs = afterMs,
                                 )
-                                if (item.actionType == RemoteOutboxActionType.CONFIRM_WAKEUP.name ||
-                                    item.actionType == RemoteOutboxActionType.REPORT_TRIGGERED.name ||
-                                    item.actionType == RemoteOutboxActionType.REPORT_UNCONFIRMED.name
-                                ) {
-                                    markPrimaryInstanceSyncState(
-                                        item.alarmId,
-                                        InstanceServerSyncState.REJECTED_WINDOW_CLOSED,
-                                    )
-                                }
+                                ApplyEffect.TRANSIENT_FAILURE
                             }
-                            ApplyEffect.PERMANENT_WITH_RECONCILE
-                        } else {
-                            val nextAttempt = item.attemptCount + 1
-                            val delayMs = computeBackoffMs(nextAttempt)
-                            outboxDao.updateAttemptState(
-                                id = item.id,
-                                status = RemoteOutboxStatus.PENDING.name,
-                                attemptCount = nextAttempt,
-                                nextAttemptAtEpochMs = afterMs + delayMs,
-                                lastErrorCode = dispatchResult.code,
-                                updatedAtEpochMs = afterMs,
-                            )
-                            ApplyEffect.TRANSIENT_FAILURE
                         }
+                        DispatchOutcome.DeviceRevoked,
+                        DispatchOutcome.SessionBindingRequired,
+                        -> ApplyEffect.PAUSED_AUTH
                     }
-                    DispatchOutcome.DeviceRevoked,
-                    DispatchOutcome.SessionBindingRequired,
-                    -> ApplyEffect.PAUSED_AUTH
+                }
+
+                when (outcomeEffect) {
+                    ApplyEffect.SUCCEEDED -> succeeded++
+                    ApplyEffect.SUCCEEDED_WITH_RECONCILE -> {
+                        succeeded++
+                        requiresFollowUpReconcile = true
+                    }
+                    ApplyEffect.TRANSIENT_FAILURE -> failedTransient++
+                    ApplyEffect.PERMANENT_WITH_RECONCILE -> {
+                        failedPermanent++
+                        requiresFollowUpReconcile = true
+                    }
+                    ApplyEffect.PAUSED_AUTH -> {
+                        pausedAuth = true
+                        break
+                    }
+                    ApplyEffect.FENCE_BROKEN -> {
+                        pausedAuth = true
+                        break
+                    }
                 }
             }
 
-            when (outcomeEffect) {
-                ApplyEffect.SUCCEEDED -> succeeded++
-                ApplyEffect.SUCCEEDED_WITH_RECONCILE -> {
-                    succeeded++
-                    requiresFollowUpReconcile = true
-                }
-                ApplyEffect.TRANSIENT_FAILURE -> failedTransient++
-                ApplyEffect.PERMANENT_WITH_RECONCILE -> {
-                    failedPermanent++
-                    requiresFollowUpReconcile = true
-                }
-                ApplyEffect.PAUSED_AUTH -> {
-                    pausedAuth = true
-                    break
-                }
-                ApplyEffect.FENCE_BROKEN -> {
-                    pausedAuth = true
-                    break
+            // P1-1 durable N1 signal: if an earlier attempt deleted a CONFIRM_SCHEDULED outbox row
+            // and was then interrupted (process death, CancellationException, or WorkManager
+            // constraint preemption resetting runAttemptCount to 0), detect the stranded
+            // enabled PENDING_SYNC remote alarm directly from durable Room state so follow-up
+            // reconciliation can never be silently lost.
+            if (!pausedAuth &&
+                !requiresFollowUpReconcile &&
+                isFenceIntact(userId, expectedGeneration, deviceIdentity.deviceId) &&
+                hasDurablePendingConfirmationReconcile(userId)
+            ) {
+                requiresFollowUpReconcile = true
+            }
+
+            // Capture delayed retry info under flushMutex; execute WorkManager Operation.await() AFTER releasing flushMutex.
+            if (!pausedAuth && isFenceIntact(userId, expectedGeneration, deviceIdentity.deviceId)) {
+                val nextPendingAt = outboxDao.getNextPendingAttemptEpochMs(userId)
+                if (nextPendingAt != null) {
+                    val delayMs = (nextPendingAt - clock.instant().toEpochMilli()).coerceAtLeast(1_000L)
+                    delayedSchedule = Triple(userId, delayMs, expectedGeneration to deviceIdentity.deviceId)
                 }
             }
+
+            OutboxFlushSummary(
+                succeeded = succeeded,
+                failedTransient = failedTransient,
+                failedPermanent = failedPermanent,
+                pausedAuth = pausedAuth,
+                requiresFollowUpReconcile = requiresFollowUpReconcile,
+            )
         }
 
-        // Schedule delayed retry if pending items remain.
-        if (!pausedAuth && isFenceIntact(userId, expectedGeneration, deviceIdentity.deviceId)) {
-            val nextPendingAt = outboxDao.getNextPendingAttemptEpochMs(userId)
-            if (nextPendingAt != null) {
-                val delayMs = (nextPendingAt - clock.instant().toEpochMilli()).coerceAtLeast(1_000L)
-                syncScheduler.enqueueOutboxFlush(delayMs)
+        delayedSchedule?.let { (owner, delayMs, fence) ->
+            val (expectedGen, expectedDeviceId) = fence
+            if (isFenceIntact(owner, expectedGen, expectedDeviceId)) {
+                syncScheduler.enqueueOutboxFlushForUser(ownerUserId = owner, delayMs = delayMs)
             }
         }
-
-        return@withLock OutboxFlushSummary(
-            succeeded = succeeded,
-            failedTransient = failedTransient,
-            failedPermanent = failedPermanent,
-            pausedAuth = pausedAuth,
-            requiresFollowUpReconcile = requiresFollowUpReconcile,
-        )
+        return summary
     }
 
     private suspend fun applySuccessLocked(
@@ -831,6 +868,27 @@ class RemoteAlarmOutboxProcessor @Inject constructor(
                 )
             }
         }
+    }
+
+    private suspend fun hasDurablePendingConfirmationReconcile(ownerUserId: String): Boolean {
+        val remoteAlarms = localAlarmDao.getRemoteAlarmsForUser(ownerUserId)
+        for (entity in remoteAlarms) {
+            if (entity.enabled &&
+                entity.status == AlarmStatus.SCHEDULED.name &&
+                entity.syncStatus == AlarmSyncStatus.PENDING_SYNC.name &&
+                entity.requiresReconcileBeforeRing
+            ) {
+                val hasPendingConfirm = outboxDao.getByAlarmId(entity.id).any { row ->
+                    row.actionType == RemoteOutboxActionType.CONFIRM_SCHEDULED.name &&
+                        (row.status == RemoteOutboxStatus.PENDING.name ||
+                            row.status == RemoteOutboxStatus.IN_FLIGHT.name)
+                }
+                if (!hasPendingConfirm) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private fun isFenceIntact(

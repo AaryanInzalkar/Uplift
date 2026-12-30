@@ -136,6 +136,10 @@ class RemoteAlarmOutboxProcessorTest {
         }
         val localDao = mockk<LocalAlarmDao>(relaxed = true) {
             coEvery { getAlarm(any()) } answers { alarms[firstArg()] }
+            coEvery { getRemoteAlarmsForUser(any()) } answers {
+                val uid = firstArg<String>()
+                alarms.values.filter { it.ownerUserId == uid && it.alarmType == AlarmType.REMOTE.name }
+            }
             coEvery { getInstancesForAlarm(any()) } answers {
                 val aid = firstArg<String>()
                 instances.values.filter { it.alarmId == aid }
@@ -435,7 +439,7 @@ class RemoteAlarmOutboxProcessorTest {
         assertTrue(h.alarms[alarmId]!!.requiresReconcileBeforeRing)
         coVerify(exactly = 1) { h.deviceRepo.handleDeviceRevokedOrInvalid(userA, deviceId) }
         coVerify(exactly = 0) { h.deviceRepo.ensureDeviceRegistered(any()) }
-        coVerify(exactly = 0) { h.syncScheduler.enqueueReconcileAndFlush(any()) }
+        coVerify(exactly = 0) { h.syncScheduler.enqueueReconcileAndFlushForUser(any(), any()) }
     }
 
     @Test
@@ -499,7 +503,7 @@ class RemoteAlarmOutboxProcessorTest {
         assertTrue(hRevoked.alarms[alarmId]!!.requiresReconcileBeforeRing)
         coVerify(exactly = 1) { hRevoked.deviceRepo.handleDeviceRevokedOrInvalid(userA, deviceId) }
         coVerify(exactly = 0) { hRevoked.deviceRepo.ensureDeviceRegistered(any()) }
-        coVerify(exactly = 0) { hRevoked.syncScheduler.enqueueReconcileAndFlush(any()) }
+        coVerify(exactly = 0) { hRevoked.syncScheduler.enqueueReconcileAndFlushForUser(any(), any()) }
 
         // Case 4: transient binding failure restores IN_FLIGHT -> PENDING with backoff and schedules delayed retry.
         val hTransient = Harness()
@@ -519,7 +523,7 @@ class RemoteAlarmOutboxProcessorTest {
         assertEquals("SESSION_BINDING_TRANSIENT", hTransient.outbox[itemTransient.id]?.lastErrorCode)
         assertEquals(1, hTransient.outbox[itemTransient.id]?.attemptCount)
         assertTrue(hTransient.outbox[itemTransient.id]!!.nextAttemptAtEpochMs > baseNow.toEpochMilli())
-        verify(exactly = 1) { hTransient.syncScheduler.enqueueOutboxFlush(any()) }
+        coVerify(exactly = 1) { hTransient.syncScheduler.enqueueOutboxFlushForUser(userA, any()) }
 
         // Case 5: deviceId changes during binding -> does NOT resend stale payload, restores PENDING, requests follow-up reconcile.
         val hChanged = Harness()
@@ -541,6 +545,63 @@ class RemoteAlarmOutboxProcessorTest {
         assertEquals(0, changedSummary.failedPermanent)
         assertEquals(RemoteOutboxStatus.PENDING.name, hChanged.outbox[itemChanged.id]?.status)
         coVerify(exactly = 1) { hChanged.api.confirmCancelled(alarmId, deviceId) }
+    }
+
+    @Test
+    fun flushDueItems_rejectsExpectedOwnerMismatch_andSchedulesDelayedFlushOutsideLocks() = runTest {
+        val h = Harness()
+        h.seedAlarm(serverStatus = "cancel_requested")
+        val item = builder.confirmCancelled(userA, alarmId, deviceId, 3L, baseNow.toEpochMilli())
+        h.outbox[item.id] = item
+        val otherUser = "22222222-2222-4222-8222-222222222222"
+
+        val mismatched = h.processor.flushDueItems(expectedOwnerUserId = otherUser)
+        assertTrue(mismatched.pausedAuth)
+        assertEquals(0, mismatched.succeeded)
+        coVerify(exactly = 0) { h.api.confirmCancelled(any(), any()) }
+
+        // Prove delayed enqueueOutboxFlushForUser runs strictly outside alarm & exclusive cleanup locks.
+        coEvery { h.api.confirmCancelled(alarmId, deviceId) } returns AppResult.Failure(AppError.NetworkUnavailable)
+        var acquiredExclusiveLockDuringSchedule = false
+        coEvery { h.syncScheduler.enqueueOutboxFlushForUser(userA, any()) } coAnswers {
+            h.lockManager.withExclusiveCleanupLock {
+                acquiredExclusiveLockDuringSchedule = true
+            }
+        }
+        val transient = h.processor.flushDueItems(expectedOwnerUserId = userA.uppercase())
+        assertEquals(1, transient.failedTransient)
+        assertTrue(acquiredExclusiveLockDuringSchedule)
+    }
+
+    @Test
+    fun flushDueItems_detectsDurablePendingConfirmationReconcileOnlyWhenConfirmRowDeleted() = runTest {
+        val h = Harness()
+        // Enabled SCHEDULED + PENDING_SYNC + requiresReconcileBeforeRing=true with NO CONFIRM_SCHEDULED row -> must reconcile!
+        h.seedAlarm(
+            status = AlarmStatus.SCHEDULED,
+            syncStatus = AlarmSyncStatus.PENDING_SYNC,
+            serverStatus = "pending_device",
+            requiresReconcile = true,
+        )
+        val strandedSummary = h.processor.flushDueItems(expectedOwnerUserId = userA)
+        assertTrue(strandedSummary.requiresFollowUpReconcile)
+
+        // With a legitimately backed-off PENDING CONFIRM_SCHEDULED row -> must NOT trigger premature follow-up reconcile.
+        val pendingConfirm = builder.confirmScheduled(userA, alarmId, deviceId, 1L, baseNow.toEpochMilli())
+            .copy(nextAttemptAtEpochMs = baseNow.plusSeconds(300).toEpochMilli())
+        h.outbox[pendingConfirm.id] = pendingConfirm
+        val awaitingConfirmSummary = h.processor.flushDueItems(expectedOwnerUserId = userA)
+        assertFalse(awaitingConfirmSummary.requiresFollowUpReconcile)
+
+        // After authoritative reconcile marks alarm SYNCED + requiresReconcileBeforeRing=false -> no follow-up reconcile.
+        h.outbox.clear()
+        h.alarms[alarmId] = h.alarms[alarmId]!!.copy(
+            syncStatus = AlarmSyncStatus.SYNCED.name,
+            serverStatus = "scheduled",
+            requiresReconcileBeforeRing = false,
+        )
+        val syncedSummary = h.processor.flushDueItems(expectedOwnerUserId = userA)
+        assertFalse(syncedSummary.requiresFollowUpReconcile)
     }
 
     @Test

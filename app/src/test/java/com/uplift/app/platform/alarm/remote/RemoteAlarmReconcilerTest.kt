@@ -875,7 +875,7 @@ class RemoteAlarmReconcilerTest {
         )
         hEarly.reconciler.reconcileForCurrentUser()
         assertTrue(hEarly.outbox.isEmpty())
-        verify(exactly = 1) { hEarly.syncScheduler.enqueueConfirmationWindowCheck(alarmId, earlyDeadlineMs, serverNow.toEpochMilli()) }
+        coVerify(exactly = 1) { hEarly.syncScheduler.enqueueConfirmationWindowCheckForUser(userA, alarmId, earlyDeadlineMs, serverNow.toEpochMilli()) }
 
         // 4. Server clock ahead of local clock past deadline -> uses max(local, server) and enqueues.
         val hSkew = FakeHarness(userA, deviceId, serverNow, clock, config, edgeJson)
@@ -940,6 +940,10 @@ class RemoteAlarmReconcilerTest {
     fun syncAndOutboxWorkers_orchestrateAtMostOneFollowUpReconcile_andRetryOnFailure() = runTest {
         val reconciler = mockk<RemoteAlarmReconciler>()
         val outboxProcessor = mockk<RemoteAlarmOutboxProcessor>()
+        val syncScheduler = mockk<RemoteAlarmSyncScheduler>(relaxed = true)
+        val identityStore = mockk<DeviceIdentityStore>(relaxed = true) {
+            every { getRevokedStateForUser(any()) } returns null
+        }
         val barrierStore = object : BarrierStateStore {
             override var isCleanupInProgress: Boolean = false
             override var lastActiveUserId: String? = userA
@@ -949,28 +953,32 @@ class RemoteAlarmReconcilerTest {
         val barrier = AccountTransitionBarrier(barrierStore, AccountCleanupStage.entries.associateWith { {} })
         val auth = mockk<AuthRepository> { every { currentUserIdOrNull() } returns userA }
         val ctx = mockk<android.content.Context>(relaxed = true)
-        val params = mockk<WorkerParameters>(relaxed = true)
+        val ownerInput = androidx.work.workDataOf(WorkManagerRemoteAlarmSyncScheduler.INPUT_OWNER_USER_ID to userA)
+        val params = mockk<WorkerParameters>(relaxed = true) {
+            every { inputData } returns ownerInput
+        }
 
-        coEvery { reconciler.reconcileForCurrentUser() } returns RemoteReconcileOutcome.Success(1, 1)
-        coEvery { outboxProcessor.flushDueItems() } returns OutboxFlushSummary(succeeded = 1, requiresFollowUpReconcile = true)
-        val syncWorker = RemoteAlarmSyncWorker(ctx, params, reconciler, outboxProcessor, barrier, auth)
+        coEvery { reconciler.reconcileForCurrentUser(expectedOwnerUserId = userA) } returns RemoteReconcileOutcome.Success(1, 1)
+        coEvery { outboxProcessor.flushDueItems(expectedOwnerUserId = userA) } returns OutboxFlushSummary(succeeded = 1, requiresFollowUpReconcile = true)
+        val syncWorker = RemoteAlarmSyncWorker(ctx, params, reconciler, outboxProcessor, barrier, auth, identityStore)
         assertEquals(ListenableWorker.Result.success(), syncWorker.doWork())
-        coVerify(exactly = 2) { reconciler.reconcileForCurrentUser() }
-        coVerify(exactly = 1) { outboxProcessor.flushDueItems() }
+        coVerify(exactly = 2) { reconciler.reconcileForCurrentUser(expectedOwnerUserId = userA) }
+        coVerify(exactly = 1) { outboxProcessor.flushDueItems(expectedOwnerUserId = userA) }
 
         // Retryable reconcile failure short-circuits before outbox flush.
         val reconciler2 = mockk<RemoteAlarmReconciler>()
         val outbox2 = mockk<RemoteAlarmOutboxProcessor>()
-        coEvery { reconciler2.reconcileForCurrentUser() } returns RemoteReconcileOutcome.RetryableFailure
-        val syncRetry = RemoteAlarmSyncWorker(ctx, params, reconciler2, outbox2, barrier, auth)
+        coEvery { reconciler2.reconcileForCurrentUser(expectedOwnerUserId = userA) } returns RemoteReconcileOutcome.RetryableFailure
+        val syncRetry = RemoteAlarmSyncWorker(ctx, params, reconciler2, outbox2, barrier, auth, identityStore)
         assertEquals(ListenableWorker.Result.retry(), syncRetry.doWork())
-        coVerify(exactly = 0) { outbox2.flushDueItems() }
+        coVerify(exactly = 0) { outbox2.flushDueItems(any()) }
 
         // Retryable failure at MAX_RETRY_ATTEMPTS returns failure() instead of looping forever.
         val exhaustedParams = mockk<WorkerParameters>(relaxed = true) {
+            every { inputData } returns ownerInput
             every { runAttemptCount } returns RemoteAlarmSyncWorker.MAX_RETRY_ATTEMPTS - 1
         }
-        val syncExhausted = RemoteAlarmSyncWorker(ctx, exhaustedParams, reconciler2, outbox2, barrier, auth)
+        val syncExhausted = RemoteAlarmSyncWorker(ctx, exhaustedParams, reconciler2, outbox2, barrier, auth, identityStore)
         assertEquals(ListenableWorker.Result.failure(), syncExhausted.doWork())
 
         // SessionBindingBlocked and DeviceRevoked stop immediately with Result.success() (no retry storm, no outbox flush).
@@ -981,24 +989,70 @@ class RemoteAlarmReconcilerTest {
         )) {
             val rBlocked = mockk<RemoteAlarmReconciler>()
             val oBlocked = mockk<RemoteAlarmOutboxProcessor>()
-            coEvery { rBlocked.reconcileForCurrentUser() } returns blocked
-            val wBlocked = RemoteAlarmSyncWorker(ctx, params, rBlocked, oBlocked, barrier, auth)
+            coEvery { rBlocked.reconcileForCurrentUser(expectedOwnerUserId = userA) } returns blocked
+            val wBlocked = RemoteAlarmSyncWorker(ctx, params, rBlocked, oBlocked, barrier, auth, identityStore)
             assertEquals(ListenableWorker.Result.success(), wBlocked.doWork())
-            coVerify(exactly = 0) { oBlocked.flushDueItems() }
+            coVerify(exactly = 0) { oBlocked.flushDueItems(any()) }
         }
 
         // Outbox worker runs flush + 1 follow-up reconcile.
         val reconciler3 = mockk<RemoteAlarmReconciler>()
         val outbox3 = mockk<RemoteAlarmOutboxProcessor>()
-        coEvery { outbox3.flushDueItems() } returns OutboxFlushSummary(succeeded = 1, requiresFollowUpReconcile = true)
-        coEvery { reconciler3.reconcileForCurrentUser() } returns RemoteReconcileOutcome.Success(1, 0)
-        val outboxWorker = RemoteAlarmOutboxWorker(ctx, params, outbox3, reconciler3, barrier, auth)
+        coEvery { outbox3.flushDueItems(expectedOwnerUserId = userA) } returns OutboxFlushSummary(succeeded = 1, requiresFollowUpReconcile = true)
+        coEvery { reconciler3.reconcileForCurrentUser(expectedOwnerUserId = userA) } returns RemoteReconcileOutcome.Success(1, 0)
+        val outboxWorker = RemoteAlarmOutboxWorker(ctx, params, outbox3, reconciler3, syncScheduler, barrier, auth, identityStore)
         assertEquals(ListenableWorker.Result.success(), outboxWorker.doWork())
-        coVerify(exactly = 1) { reconciler3.reconcileForCurrentUser() }
+        coVerify(exactly = 1) { reconciler3.reconcileForCurrentUser(expectedOwnerUserId = userA) }
 
         // Cleanup pending skips cleanly.
         barrierStore.isCleanupInProgress = true
         assertEquals(ListenableWorker.Result.success(), outboxWorker.doWork())
+    }
+
+    @Test
+    fun reconcile_rejectsExpectedOwnerMismatch_andSchedulesConfirmationWindowOutsideAlarmLock() = runTest {
+        val h = FakeHarness(userA, deviceId, serverNow, clock, config, edgeJson)
+        val otherUser = "22222222-2222-4222-8222-222222222222"
+        assertEquals(
+            RemoteReconcileOutcome.SkippedUnauthenticated,
+            h.reconciler.reconcileForCurrentUser(expectedOwnerUserId = otherUser),
+        )
+        coVerify(exactly = 0) { h.api.reconcilePending(any(), any()) }
+
+        // Confirmation window scheduling runs strictly AFTER releasing alarm lock.
+        val earlyTriggeredMs = serverNow.minusSeconds(10 * 60).toEpochMilli()
+        val earlyDeadlineMs = earlyTriggeredMs + 15 * 60_000L
+        seedRemoteAlarm(
+            h,
+            serverStatus = "triggered",
+            version = 3,
+            primaryTriggeredAt = earlyTriggeredMs,
+            evidence = AlarmTriggerEvidence.ALERT_DISPATCHED,
+            instanceState = AlarmInstanceState.UNCONFIRMED,
+            resolutionReason = AlarmResolutionReason.USER_STOPPED,
+            status = AlarmStatus.UNCONFIRMED,
+        )
+        coEvery { h.api.reconcilePending(deviceId, listOf(alarmId)) } returns AppResult.Success(
+            ReconcilePendingResponseDto(
+                true,
+                serverNow.toString(),
+                deviceId,
+                true,
+                emptyList(),
+                listOf(KnownAlarmResolutionDto(alarmId, "terminal", 3L, "triggered", assignedToThisDevice = true)),
+            ),
+        )
+        var acquiredExclusiveDuringConfirmSchedule = false
+        coEvery {
+            h.syncScheduler.enqueueConfirmationWindowCheckForUser(userA, alarmId, earlyDeadlineMs, serverNow.toEpochMilli())
+        } coAnswers {
+            h.lockManager.withExclusiveCleanupLock {
+                acquiredExclusiveDuringConfirmSchedule = true
+            }
+        }
+        val outcome = h.reconciler.reconcileForCurrentUser(expectedOwnerUserId = userA.uppercase())
+        assertTrue(outcome is RemoteReconcileOutcome.Success)
+        assertTrue(acquiredExclusiveDuringConfirmSchedule)
     }
 
     @Test
