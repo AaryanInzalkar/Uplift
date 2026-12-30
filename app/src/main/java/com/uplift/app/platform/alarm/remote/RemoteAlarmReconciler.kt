@@ -33,7 +33,6 @@ import com.uplift.app.domain.model.InstanceServerSyncState
 import com.uplift.app.domain.model.LocalAlarm
 import com.uplift.app.domain.model.SchedulingPrecision
 import com.uplift.app.domain.repository.AuthRepository
-import com.uplift.app.domain.repository.DeviceRegistrationReason
 import com.uplift.app.domain.repository.DeviceRepository
 import com.uplift.app.platform.alarm.AlarmPermissionChecker
 import com.uplift.app.platform.alarm.AlarmRingingPresenter
@@ -48,6 +47,7 @@ import javax.inject.Singleton
 sealed interface RemoteReconcileOutcome {
     data class Success(val processedCount: Int, val enqueuedOutboxCount: Int) : RemoteReconcileOutcome
     data object SkippedUnauthenticated : RemoteReconcileOutcome
+    data object SessionBindingBlocked : RemoteReconcileOutcome
     data object RetryableFailure : RemoteReconcileOutcome
     data object DeviceRevoked : RemoteReconcileOutcome
 }
@@ -91,13 +91,17 @@ class RemoteAlarmReconciler @Inject constructor(
         }
         val userId = authRepository.currentUserIdOrNull()?.trim()?.takeIf { it.isNotEmpty() }
             ?: return RemoteReconcileOutcome.SkippedUnauthenticated
-        if (accountTransitionBarrier.lastActiveUserId()?.trim() != userId) {
+        if (accountTransitionBarrier.lastActiveUserId()?.trim()?.equals(userId, ignoreCase = true) != true) {
             return RemoteReconcileOutcome.SkippedUnauthenticated
         }
         val expectedGeneration = accountTransitionBarrier.currentTransitionGeneration()
+        if (deviceIdentityStore.getRevokedStateForUser(userId) != null) {
+            return RemoteReconcileOutcome.DeviceRevoked
+        }
         val deviceIdentity = deviceIdentityStore.getForUser(userId)
             ?: return RemoteReconcileOutcome.SkippedUnauthenticated
-        val deviceId = deviceIdentity.deviceId
+        var activeDeviceId = deviceIdentity.deviceId
+        var sessionBindingAttempted = false
 
         val knownIds = localAlarmDao.getReconcilableRemoteAlarmIdsForUser(userId)
         val chunks = if (knownIds.isEmpty()) {
@@ -113,31 +117,76 @@ class RemoteAlarmReconciler @Inject constructor(
         val exactGranted = permissionChecker.canScheduleExactAlarms()
 
         for (chunk in chunks) {
-            if (!isFenceIntact(userId, expectedGeneration, deviceId)) {
+            if (!isFenceIntact(userId, expectedGeneration, activeDeviceId)) {
                 return RemoteReconcileOutcome.SkippedUnauthenticated
             }
 
             // HTTP strictly outside any alarm lock or Room transaction.
-            val apiResult = alarmDeviceSyncApi.reconcilePending(deviceId, chunk)
+            var apiResult = alarmDeviceSyncApi.reconcilePending(activeDeviceId, chunk)
+            if (apiResult is AppResult.Failure && apiResult.error == AppError.DeviceSessionBindingRequired) {
+                if (sessionBindingAttempted) {
+                    return RemoteReconcileOutcome.SessionBindingBlocked
+                }
+                sessionBindingAttempted = true
+                when (val bindResult = deviceRepository.attemptSingleSessionBinding(userId, activeDeviceId)) {
+                    is AppResult.Success -> {
+                        val boundDeviceId = bindResult.data.deviceId
+                        if (!isFenceIntact(userId, expectedGeneration, boundDeviceId)) {
+                            return RemoteReconcileOutcome.SkippedUnauthenticated
+                        }
+                        activeDeviceId = boundDeviceId
+                        apiResult = alarmDeviceSyncApi.reconcilePending(activeDeviceId, chunk)
+                        if (apiResult is AppResult.Failure && apiResult.error == AppError.DeviceSessionBindingRequired) {
+                            return RemoteReconcileOutcome.SessionBindingBlocked
+                        }
+                    }
+                    is AppResult.Failure -> {
+                        if (bindResult.error == AppError.DeviceRevokedOrInvalid) {
+                            handleDeviceRevoked(userId, expectedGeneration, activeDeviceId, knownIds)
+                            return RemoteReconcileOutcome.DeviceRevoked
+                        }
+                        if (!isAccountSessionIntact(userId, expectedGeneration)) {
+                            return RemoteReconcileOutcome.SkippedUnauthenticated
+                        }
+                        return if (isTransientError(bindResult.error)) {
+                            RemoteReconcileOutcome.RetryableFailure
+                        } else {
+                            RemoteReconcileOutcome.SessionBindingBlocked
+                        }
+                    }
+                }
+            }
             val dto = when (apiResult) {
                 is AppResult.Success -> apiResult.data
                 is AppResult.Failure -> {
-                    if (apiResult.error == AppError.DeviceRevokedOrInvalid) {
-                        handleDeviceRevoked(userId, expectedGeneration, deviceId, knownIds)
-                        return RemoteReconcileOutcome.DeviceRevoked
+                    when (apiResult.error) {
+                        AppError.DeviceRevokedOrInvalid -> {
+                            handleDeviceRevoked(userId, expectedGeneration, activeDeviceId, knownIds)
+                            return RemoteReconcileOutcome.DeviceRevoked
+                        }
+                        AppError.DeviceSessionBindingRequired ->
+                            return RemoteReconcileOutcome.SessionBindingBlocked
+                        AppError.FreshAuthRequired,
+                        AppError.Unauthorized,
+                        AppError.SessionExpired,
+                        AppError.NotConfigured,
+                        -> return RemoteReconcileOutcome.SkippedUnauthenticated
+                        else ->
+                            // Never treat failed/timed-out query as cancellation or absence.
+                            return RemoteReconcileOutcome.RetryableFailure
                     }
-                    // Never treat failed/timed-out query as cancellation or absence.
-                    return RemoteReconcileOutcome.RetryableFailure
                 }
             }
 
-            if (!isFenceIntact(userId, expectedGeneration, deviceId)) {
+            if (!isFenceIntact(userId, expectedGeneration, activeDeviceId)) {
                 return RemoteReconcileOutcome.SkippedUnauthenticated
             }
 
             val primaryUpdated = accountTransitionBarrier.withCleanAccountFence(userId, expectedGeneration) {
-                if (authRepository.currentUserIdOrNull()?.trim() != userId) return@withCleanAccountFence null
-                deviceIdentityStore.updatePrimaryStatus(userId, deviceId, dto.isPrimaryAlarmDevice)
+                if (authRepository.currentUserIdOrNull()?.trim()?.equals(userId, ignoreCase = true) != true) {
+                    return@withCleanAccountFence null
+                }
+                deviceIdentityStore.updatePrimaryStatus(userId, activeDeviceId, dto.isPrimaryAlarmDevice)
             }
             if (primaryUpdated == null) {
                 return RemoteReconcileOutcome.SkippedUnauthenticated
@@ -148,12 +197,12 @@ class RemoteAlarmReconciler @Inject constructor(
 
             val activeById = dto.activeAlarms.associateBy { it.alarmId.trim().lowercase() }
             for (active in dto.activeAlarms) {
-                if (!isFenceIntact(userId, expectedGeneration, deviceId)) {
+                if (!isFenceIntact(userId, expectedGeneration, activeDeviceId)) {
                     return RemoteReconcileOutcome.SkippedUnauthenticated
                 }
                 val result = applyActiveAlarm(
                     ownerUserId = userId,
-                    deviceId = deviceId,
+                    deviceId = activeDeviceId,
                     expectedGeneration = expectedGeneration,
                     dto = active,
                     isPrimaryDevice = dto.isPrimaryAlarmDevice,
@@ -170,7 +219,7 @@ class RemoteAlarmReconciler @Inject constructor(
             }
 
             for (resolution in dto.knownAlarmResolutions) {
-                if (!isFenceIntact(userId, expectedGeneration, deviceId)) {
+                if (!isFenceIntact(userId, expectedGeneration, activeDeviceId)) {
                     return RemoteReconcileOutcome.SkippedUnauthenticated
                 }
                 val alarmKey = resolution.alarmId.trim().lowercase()
@@ -180,7 +229,7 @@ class RemoteAlarmReconciler @Inject constructor(
                 }
                 val result = applyResolution(
                     ownerUserId = userId,
-                    deviceId = deviceId,
+                    deviceId = activeDeviceId,
                     expectedGeneration = expectedGeneration,
                     dto = resolution,
                     serverNowIso = dto.serverNow,
@@ -199,18 +248,18 @@ class RemoteAlarmReconciler @Inject constructor(
             presenter.cancelRingingAndFallbackNotifications()
         }
 
-        if (exactRevokedDisarmedCount > 0 && isFenceIntact(userId, expectedGeneration, deviceId)) {
+        if (exactRevokedDisarmedCount > 0 && isFenceIntact(userId, expectedGeneration, activeDeviceId)) {
             presenter.postExactPermissionRevokedNotification(exactRevokedDisarmedCount)
         }
 
-        if (isFenceIntact(userId, expectedGeneration, deviceId)) {
+        if (isFenceIntact(userId, expectedGeneration, activeDeviceId)) {
             lockManager.withAlarmLock("fcm_dedup_prune:$userId") {
-                if (isFenceIntact(userId, expectedGeneration, deviceId)) {
+                if (isFenceIntact(userId, expectedGeneration, activeDeviceId)) {
                     fcmDedupDao.pruneExpired(clock.instant().toEpochMilli())
                 }
             }
         }
-        if (enqueuedOutboxCount > 0 && isFenceIntact(userId, expectedGeneration, deviceId)) {
+        if (enqueuedOutboxCount > 0 && isFenceIntact(userId, expectedGeneration, activeDeviceId)) {
             syncScheduler.enqueueOutboxFlush()
         }
         return RemoteReconcileOutcome.Success(
@@ -1082,7 +1131,7 @@ class RemoteAlarmReconciler @Inject constructor(
         val nowMs = clock.instant().toEpochMilli()
         for (alarmId in knownAlarmIds) {
             lockManager.withAlarmLock(alarmId) { token ->
-                if (!isFenceIntact(userId, expectedGeneration, deviceId)) return@withAlarmLock
+                if (!isRevokedCleanupFenceIntact(userId, expectedGeneration, deviceId)) return@withAlarmLock
                 val alarm = localAlarmDao.getAlarm(alarmId)?.toDomain() ?: return@withAlarmLock
                 if (alarm.primaryTriggeredAtEpochMs == null) {
                     schedulerGate.cancelAllRemoteSlotsLocked(token, alarmId, alarm.alarmRequestCode)
@@ -1099,10 +1148,9 @@ class RemoteAlarmReconciler @Inject constructor(
                 }
             }
         }
-        if (!isFenceIntact(userId, expectedGeneration, deviceId)) return
+        if (!isRevokedCleanupFenceIntact(userId, expectedGeneration, deviceId)) return
+        // Preserve revoked device identity and fail closed; NEVER re-register with a tainted session.
         deviceRepository.handleDeviceRevokedOrInvalid(userId, deviceId)
-        if (!isAccountSessionIntact(userId, expectedGeneration)) return
-        deviceRepository.ensureDeviceRegistered(DeviceRegistrationReason.RECOVERY_AFTER_REVOKED)
     }
 
     private suspend fun highestEvidence(alarmId: String): AlarmTriggerEvidence =
@@ -1127,7 +1175,20 @@ class RemoteAlarmReconciler @Inject constructor(
         expectedDeviceId: String,
     ): Boolean {
         if (!isAccountSessionIntact(userId, expectedGeneration)) return false
-        return deviceIdentityStore.getForUser(userId)?.deviceId == expectedDeviceId
+        return deviceIdentityStore.getForUser(userId)?.deviceId
+            ?.equals(expectedDeviceId, ignoreCase = true) == true
+    }
+
+    private fun isRevokedCleanupFenceIntact(
+        userId: String,
+        expectedGeneration: Long,
+        expectedDeviceId: String,
+    ): Boolean {
+        if (!isAccountSessionIntact(userId, expectedGeneration)) return false
+        val activeId = deviceIdentityStore.getForUser(userId)?.deviceId
+        if (activeId != null) return activeId.equals(expectedDeviceId, ignoreCase = true)
+        val revokedId = deviceIdentityStore.getRevokedStateForUser(userId)?.revokedDeviceId
+        return revokedId != null && revokedId.equals(expectedDeviceId, ignoreCase = true)
     }
 
     private fun isAccountSessionIntact(
@@ -1136,9 +1197,15 @@ class RemoteAlarmReconciler @Inject constructor(
     ): Boolean {
         if (accountTransitionBarrier.isCleanupPending()) return false
         if (accountTransitionBarrier.currentTransitionGeneration() != expectedGeneration) return false
-        if (authRepository.currentUserIdOrNull()?.trim() != userId) return false
-        return accountTransitionBarrier.lastActiveUserId()?.trim() == userId
+        if (authRepository.currentUserIdOrNull()?.trim()?.equals(userId, ignoreCase = true) != true) return false
+        return accountTransitionBarrier.lastActiveUserId()?.trim()?.equals(userId, ignoreCase = true) == true
     }
+
+    private fun isTransientError(error: AppError): Boolean =
+        error == AppError.NetworkUnavailable ||
+            error == AppError.Timeout ||
+            error == AppError.RateLimited ||
+            error is AppError.Unknown
 
     private data class ApplyAlarmResult(
         val enqueuedOutbox: Int = 0,

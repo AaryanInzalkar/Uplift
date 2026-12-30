@@ -5,6 +5,7 @@ import com.uplift.app.core.security.AccountTransitionBarrier
 import com.uplift.app.core.security.BarrierStateStore
 import com.uplift.app.core.security.DeviceIdentityStore
 import com.uplift.app.core.security.StoredDeviceIdentity
+import com.uplift.app.core.security.StoredRevokedDeviceState
 import com.uplift.app.data.local.db.AlarmTransactionRunner
 import com.uplift.app.data.local.db.dao.LocalAlarmDao
 import com.uplift.app.data.local.db.dao.RemoteAlarmOutboxDao
@@ -111,13 +112,21 @@ class RemoteAlarmOutboxProcessorTest {
                 lastSyncedOsVersion = "16",
                 lastRegisteredAtEpochMs = baseNow.toEpochMilli(),
             )
+            var revoked: StoredRevokedDeviceState? = null
             override fun getIdentity() = id
             override fun getForUser(ownerUserId: String) = id?.takeIf { it.ownerUserId == ownerUserId }
-            override fun saveIdentity(identity: StoredDeviceIdentity): Boolean { id = identity; return true }
+            override fun saveIdentity(identity: StoredDeviceIdentity): Boolean { id = identity; revoked = null; return true }
             override fun updatePrimaryStatus(ownerUserId: String, deviceId: String, isPrimary: Boolean): Boolean {
                 id = id?.copy(isPrimaryAlarmDevice = isPrimary); return true
             }
-            override fun clear(): Boolean { id = null; return true }
+            override fun clear(): Boolean { id = null; revoked = null; return true }
+            override fun getRevokedStateForUser(ownerUserId: String): StoredRevokedDeviceState? =
+                revoked?.takeIf { it.ownerUserId == ownerUserId }
+            override fun markRevoked(ownerUserId: String, revokedDeviceId: String, revokedAtEpochMs: Long): Boolean {
+                id = null
+                revoked = StoredRevokedDeviceState(ownerUserId, revokedDeviceId, revokedAtEpochMs)
+                return true
+            }
         }
         val txRunner = object : AlarmTransactionRunner {
             override suspend fun <T> runInTransaction(block: suspend () -> T): T {
@@ -409,7 +418,7 @@ class RemoteAlarmOutboxProcessorTest {
     }
 
     @Test
-    fun deviceRevokedDuringOutbox_callsRecoveryAndStopsLoop() = runTest {
+    fun deviceRevokedDuringOutbox_disarmsAlarmsAndStopsWithoutRetryStorm() = runTest {
         val h = Harness()
         h.seedAlarm(serverStatus = "cancel_requested")
         val item = builder.confirmCancelled(userA, alarmId, deviceId, 3L, baseNow.toEpochMilli())
@@ -419,8 +428,119 @@ class RemoteAlarmOutboxProcessorTest {
 
         val summary = h.processor.flushDueItems()
         assertEquals(1, summary.failedPermanent)
+        assertTrue(summary.pausedAuth)
         assertEquals(RemoteOutboxStatus.TERMINAL_FAILED.name, h.outbox[item.id]?.status)
+        assertFalse(h.alarms[alarmId]!!.enabled)
+        assertEquals(null, h.alarms[alarmId]!!.nextTriggerAtEpochMs)
+        assertTrue(h.alarms[alarmId]!!.requiresReconcileBeforeRing)
         coVerify(exactly = 1) { h.deviceRepo.handleDeviceRevokedOrInvalid(userA, deviceId) }
+        coVerify(exactly = 0) { h.deviceRepo.ensureDeviceRegistered(any()) }
+        coVerify(exactly = 0) { h.syncScheduler.enqueueReconcileAndFlush(any()) }
+    }
+
+    @Test
+    fun sessionBindingRequiredDuringOutbox_bindsOnce_retriesOrRequeuesPendingWithoutPermanentFailure() = runTest {
+        // Case 1: binding succeeds -> retries item once and completes cleanly.
+        val hOk = Harness()
+        hOk.seedAlarm(serverStatus = "cancel_requested")
+        val itemOk = builder.confirmCancelled(userA, alarmId, deviceId, 3L, baseNow.toEpochMilli())
+        hOk.outbox[itemOk.id] = itemOk
+        val boundIdentity = StoredDeviceIdentity(deviceId, userA, true)
+        coEvery { hOk.api.confirmCancelled(alarmId, deviceId) } returnsMany listOf(
+            AppResult.Failure(AppError.DeviceSessionBindingRequired),
+            AppResult.Success(ConfirmCancelledResponseDto(alarmId, "cancelled", 4L)),
+        )
+        coEvery { hOk.deviceRepo.attemptSingleSessionBinding(userA, deviceId) } returns AppResult.Success(boundIdentity)
+
+        val okSummary = hOk.processor.flushDueItems()
+        assertEquals(1, okSummary.succeeded)
+        assertEquals(0, okSummary.failedPermanent)
+        assertFalse(okSummary.pausedAuth)
+        coVerify(exactly = 1) { hOk.deviceRepo.attemptSingleSessionBinding(userA, deviceId) }
+        coVerify(exactly = 2) { hOk.api.confirmCancelled(alarmId, deviceId) }
+
+        // Case 2: binding fails or retry still needs binding -> requeued PENDING (NOT TERMINAL_FAILED) and pauses.
+        val hPause = Harness()
+        hPause.seedAlarm(serverStatus = "cancel_requested")
+        val itemPause = builder.confirmCancelled(userA, alarmId, deviceId, 3L, baseNow.toEpochMilli())
+        hPause.outbox[itemPause.id] = itemPause
+        coEvery { hPause.api.confirmCancelled(alarmId, deviceId) } returns
+            AppResult.Failure(AppError.DeviceSessionBindingRequired)
+        coEvery { hPause.deviceRepo.attemptSingleSessionBinding(userA, deviceId) } returns
+            AppResult.Success(boundIdentity)
+
+        val pauseSummary = hPause.processor.flushDueItems()
+        assertEquals(0, pauseSummary.failedPermanent)
+        assertTrue(pauseSummary.pausedAuth)
+        assertEquals(RemoteOutboxStatus.PENDING.name, hPause.outbox[itemPause.id]?.status)
+        assertEquals("DEVICE_SESSION_BINDING_REQUIRED", hPause.outbox[itemPause.id]?.lastErrorCode)
+        assertEquals(0, hPause.outbox[itemPause.id]?.attemptCount)
+        coVerify(exactly = 1) { hPause.deviceRepo.attemptSingleSessionBinding(userA, deviceId) }
+        coVerify(exactly = 2) { hPause.api.confirmCancelled(alarmId, deviceId) }
+
+        // Case 3: binding fails with DeviceRevokedOrInvalid AND marks store revoked -> STILL marks TERMINAL_FAILED and disarms.
+        val hRevoked = Harness()
+        hRevoked.seedAlarm(serverStatus = "cancel_requested")
+        val itemRevoked = builder.confirmCancelled(userA, alarmId, deviceId, 3L, baseNow.toEpochMilli())
+        hRevoked.outbox[itemRevoked.id] = itemRevoked
+        coEvery { hRevoked.api.confirmCancelled(alarmId, deviceId) } returns
+            AppResult.Failure(AppError.DeviceSessionBindingRequired)
+        coEvery { hRevoked.deviceRepo.attemptSingleSessionBinding(userA, deviceId) } coAnswers {
+            hRevoked.identityStore.markRevoked(userA, deviceId, baseNow.toEpochMilli())
+            AppResult.Failure(AppError.DeviceRevokedOrInvalid)
+        }
+
+        val revokedSummary = hRevoked.processor.flushDueItems()
+        assertEquals(1, revokedSummary.failedPermanent)
+        assertTrue(revokedSummary.pausedAuth)
+        assertEquals(RemoteOutboxStatus.TERMINAL_FAILED.name, hRevoked.outbox[itemRevoked.id]?.status)
+        assertFalse(hRevoked.alarms[alarmId]!!.enabled)
+        assertEquals(null, hRevoked.alarms[alarmId]!!.nextTriggerAtEpochMs)
+        assertTrue(hRevoked.alarms[alarmId]!!.requiresReconcileBeforeRing)
+        coVerify(exactly = 1) { hRevoked.deviceRepo.handleDeviceRevokedOrInvalid(userA, deviceId) }
+        coVerify(exactly = 0) { hRevoked.deviceRepo.ensureDeviceRegistered(any()) }
+        coVerify(exactly = 0) { hRevoked.syncScheduler.enqueueReconcileAndFlush(any()) }
+
+        // Case 4: transient binding failure restores IN_FLIGHT -> PENDING with backoff and schedules delayed retry.
+        val hTransient = Harness()
+        hTransient.seedAlarm(serverStatus = "cancel_requested")
+        val itemTransient = builder.confirmCancelled(userA, alarmId, deviceId, 3L, baseNow.toEpochMilli())
+        hTransient.outbox[itemTransient.id] = itemTransient
+        coEvery { hTransient.api.confirmCancelled(alarmId, deviceId) } returns
+            AppResult.Failure(AppError.DeviceSessionBindingRequired)
+        coEvery { hTransient.deviceRepo.attemptSingleSessionBinding(userA, deviceId) } returns
+            AppResult.Failure(AppError.NetworkUnavailable)
+
+        val transientSummary = hTransient.processor.flushDueItems()
+        assertEquals(1, transientSummary.failedTransient)
+        assertEquals(0, transientSummary.failedPermanent)
+        assertFalse(transientSummary.pausedAuth)
+        assertEquals(RemoteOutboxStatus.PENDING.name, hTransient.outbox[itemTransient.id]?.status)
+        assertEquals("SESSION_BINDING_TRANSIENT", hTransient.outbox[itemTransient.id]?.lastErrorCode)
+        assertEquals(1, hTransient.outbox[itemTransient.id]?.attemptCount)
+        assertTrue(hTransient.outbox[itemTransient.id]!!.nextAttemptAtEpochMs > baseNow.toEpochMilli())
+        verify(exactly = 1) { hTransient.syncScheduler.enqueueOutboxFlush(any()) }
+
+        // Case 5: deviceId changes during binding -> does NOT resend stale payload, restores PENDING, requests follow-up reconcile.
+        val hChanged = Harness()
+        hChanged.seedAlarm(serverStatus = "cancel_requested")
+        val itemChanged = builder.confirmCancelled(userA, alarmId, deviceId, 3L, baseNow.toEpochMilli())
+        hChanged.outbox[itemChanged.id] = itemChanged
+        val newDeviceId = "99999999-9999-4999-8999-999999999999"
+        coEvery { hChanged.api.confirmCancelled(alarmId, deviceId) } returns
+            AppResult.Failure(AppError.DeviceSessionBindingRequired)
+        coEvery { hChanged.deviceRepo.attemptSingleSessionBinding(userA, deviceId) } coAnswers {
+            val newIdentity = StoredDeviceIdentity(newDeviceId, userA, true)
+            hChanged.identityStore.saveIdentity(newIdentity)
+            AppResult.Success(newIdentity)
+        }
+
+        val changedSummary = hChanged.processor.flushDueItems()
+        assertTrue(changedSummary.pausedAuth)
+        assertTrue(changedSummary.requiresFollowUpReconcile)
+        assertEquals(0, changedSummary.failedPermanent)
+        assertEquals(RemoteOutboxStatus.PENDING.name, hChanged.outbox[itemChanged.id]?.status)
+        coVerify(exactly = 1) { hChanged.api.confirmCancelled(alarmId, deviceId) }
     }
 
     @Test

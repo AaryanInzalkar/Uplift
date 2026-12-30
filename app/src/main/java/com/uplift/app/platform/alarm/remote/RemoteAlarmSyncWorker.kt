@@ -30,17 +30,34 @@ class RemoteAlarmSyncWorker @AssistedInject constructor(
         if (accountTransitionBarrier.isCleanupPending() || authRepository.currentUserIdOrNull().isNullOrBlank()) {
             return Result.success()
         }
-        val reconcileOutcome = reconciler.reconcileForCurrentUser()
-        if (reconcileOutcome is RemoteReconcileOutcome.RetryableFailure) {
-            return Result.retry()
-        }
-        val flushSummary = outboxProcessor.flushDueItems()
-        if (flushSummary.requiresFollowUpReconcile) {
-            val followUp = reconciler.reconcileForCurrentUser()
-            if (followUp is RemoteReconcileOutcome.RetryableFailure) {
-                return Result.retry()
+        return when (reconciler.reconcileForCurrentUser()) {
+            RemoteReconcileOutcome.RetryableFailure -> boundedRetry()
+            RemoteReconcileOutcome.DeviceRevoked,
+            RemoteReconcileOutcome.SessionBindingBlocked,
+            RemoteReconcileOutcome.SkippedUnauthenticated,
+            -> Result.success()
+            is RemoteReconcileOutcome.Success -> {
+                val flushSummary = outboxProcessor.flushDueItems()
+                if (flushSummary.requiresFollowUpReconcile) {
+                    when (reconciler.reconcileForCurrentUser()) {
+                        RemoteReconcileOutcome.RetryableFailure -> boundedRetry()
+                        RemoteReconcileOutcome.DeviceRevoked,
+                        RemoteReconcileOutcome.SessionBindingBlocked,
+                        RemoteReconcileOutcome.SkippedUnauthenticated,
+                        is RemoteReconcileOutcome.Success,
+                        -> Result.success()
+                    }
+                } else {
+                    Result.success()
+                }
             }
         }
-        return Result.success()
+    }
+
+    private fun boundedRetry(): Result =
+        if (runAttemptCount + 1 < MAX_RETRY_ATTEMPTS) Result.retry() else Result.failure()
+
+    companion object {
+        const val MAX_RETRY_ATTEMPTS = 5
     }
 }

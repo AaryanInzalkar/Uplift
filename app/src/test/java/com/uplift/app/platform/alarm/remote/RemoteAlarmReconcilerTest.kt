@@ -6,6 +6,7 @@ import com.uplift.app.core.security.AccountTransitionBarrier
 import com.uplift.app.core.security.BarrierStateStore
 import com.uplift.app.core.security.DeviceIdentityStore
 import com.uplift.app.core.security.StoredDeviceIdentity
+import com.uplift.app.core.security.StoredRevokedDeviceState
 import com.uplift.app.data.local.db.AlarmTransactionRunner
 import com.uplift.app.data.local.db.dao.FcmDeliveryDedupDao
 import com.uplift.app.data.local.db.dao.LocalAlarmDao
@@ -119,11 +120,13 @@ class RemoteAlarmReconcilerTest {
                 lastSyncedOsVersion = "16",
                 lastRegisteredAtEpochMs = now.toEpochMilli(),
             )
+            var revoked: StoredRevokedDeviceState? = null
             override fun getIdentity(): StoredDeviceIdentity? = stored
             override fun getForUser(ownerUserId: String): StoredDeviceIdentity? =
                 stored?.takeIf { it.ownerUserId == ownerUserId }
             override fun saveIdentity(identity: StoredDeviceIdentity): Boolean {
                 stored = identity
+                revoked = null
                 return true
             }
             override fun updatePrimaryStatus(ownerUserId: String, deviceId: String, isPrimary: Boolean): Boolean {
@@ -132,6 +135,14 @@ class RemoteAlarmReconcilerTest {
             }
             override fun clear(): Boolean {
                 stored = null
+                revoked = null
+                return true
+            }
+            override fun getRevokedStateForUser(ownerUserId: String): StoredRevokedDeviceState? =
+                revoked?.takeIf { it.ownerUserId == ownerUserId }
+            override fun markRevoked(ownerUserId: String, revokedDeviceId: String, revokedAtEpochMs: Long): Boolean {
+                stored = null
+                revoked = StoredRevokedDeviceState(ownerUserId, revokedDeviceId, revokedAtEpochMs)
                 return true
             }
         }
@@ -553,7 +564,7 @@ class RemoteAlarmReconcilerTest {
     }
 
     @Test
-    fun deviceRevokedError_invokesRecoveryAndDisarmsUnfiredAlarms() = runTest {
+    fun deviceRevokedError_disarmsUnfiredAlarmsWithoutTaintedReRegistration() = runTest {
         val h = FakeHarness(userA, deviceId, serverNow, clock, config, edgeJson)
         seedRemoteAlarm(h, version = 2, primaryTriggeredAt = null)
         coEvery { h.api.reconcilePending(deviceId, listOf(alarmId)) } returns
@@ -561,9 +572,105 @@ class RemoteAlarmReconcilerTest {
 
         val outcome = h.reconciler.reconcileForCurrentUser()
         assertEquals(RemoteReconcileOutcome.DeviceRevoked, outcome)
+        assertFalse(h.alarms[alarmId]!!.enabled)
+        assertEquals(null, h.alarms[alarmId]!!.nextTriggerAtEpochMs)
         assertTrue(h.alarms[alarmId]!!.requiresReconcileBeforeRing)
         coVerify(exactly = 1) { h.deviceRepo.handleDeviceRevokedOrInvalid(userA, deviceId) }
+        coVerify(exactly = 0) { h.deviceRepo.ensureDeviceRegistered(any()) }
         verify(atLeast = 1) { h.scheduler.cancelAllForAlarm(10) }
+    }
+
+    @Test
+    fun sessionBindingRequired_bindsAtMostOnce_retriesOnSuccess_andPreventsLoop() = runTest {
+        // Case 1: binding succeeds -> retries reconcile once and succeeds.
+        val hOk = FakeHarness(userA, deviceId, serverNow, clock, config, edgeJson)
+        seedRemoteAlarm(hOk, version = 2, primaryTriggeredAt = null)
+        val boundIdentity = StoredDeviceIdentity(deviceId, userA, true)
+        coEvery { hOk.api.reconcilePending(deviceId, listOf(alarmId)) } returnsMany listOf(
+            AppResult.Failure(AppError.DeviceSessionBindingRequired),
+            AppResult.Success(
+                ReconcilePendingResponseDto(
+                    true, serverNow.toString(), deviceId, true,
+                    emptyList(),
+                    listOf(KnownAlarmResolutionDto(alarmId, "active", 2L, "scheduled", assignedToThisDevice = true)),
+                ),
+            ),
+        )
+        coEvery { hOk.deviceRepo.attemptSingleSessionBinding(userA, deviceId) } returns AppResult.Success(boundIdentity)
+
+        val okOutcome = hOk.reconciler.reconcileForCurrentUser()
+        assertTrue(okOutcome is RemoteReconcileOutcome.Success)
+        coVerify(exactly = 1) { hOk.deviceRepo.attemptSingleSessionBinding(userA, deviceId) }
+        coVerify(exactly = 2) { hOk.api.reconcilePending(deviceId, listOf(alarmId)) }
+
+        // Case 2: retry still returns DEVICE_SESSION_BINDING_REQUIRED -> SessionBindingBlocked (never endless retry).
+        val hLoop = FakeHarness(userA, deviceId, serverNow, clock, config, edgeJson)
+        seedRemoteAlarm(hLoop, version = 2, primaryTriggeredAt = null)
+        coEvery { hLoop.api.reconcilePending(deviceId, listOf(alarmId)) } returns
+            AppResult.Failure(AppError.DeviceSessionBindingRequired)
+        coEvery { hLoop.deviceRepo.attemptSingleSessionBinding(userA, deviceId) } returns AppResult.Success(boundIdentity)
+
+        val loopOutcome = hLoop.reconciler.reconcileForCurrentUser()
+        assertEquals(RemoteReconcileOutcome.SessionBindingBlocked, loopOutcome)
+        coVerify(exactly = 1) { hLoop.deviceRepo.attemptSingleSessionBinding(userA, deviceId) }
+        coVerify(exactly = 2) { hLoop.api.reconcilePending(deviceId, listOf(alarmId)) }
+        verify(exactly = 0) { hLoop.scheduler.cancelAllForAlarm(any()) }
+
+        // Case 3: binding fails transiently -> RetryableFailure; subsequent call recovers.
+        val hTransient = FakeHarness(userA, deviceId, serverNow, clock, config, edgeJson)
+        seedRemoteAlarm(hTransient, version = 2, primaryTriggeredAt = null)
+        coEvery { hTransient.api.reconcilePending(deviceId, listOf(alarmId)) } returnsMany listOf(
+            AppResult.Failure(AppError.DeviceSessionBindingRequired),
+            AppResult.Failure(AppError.DeviceSessionBindingRequired),
+            AppResult.Success(
+                ReconcilePendingResponseDto(
+                    true, serverNow.toString(), deviceId, true,
+                    emptyList(),
+                    listOf(KnownAlarmResolutionDto(alarmId, "active", 2L, "scheduled", assignedToThisDevice = true)),
+                ),
+            ),
+        )
+        coEvery { hTransient.deviceRepo.attemptSingleSessionBinding(userA, deviceId) } returnsMany listOf(
+            AppResult.Failure(AppError.NetworkUnavailable),
+            AppResult.Success(boundIdentity),
+        )
+        assertEquals(RemoteReconcileOutcome.RetryableFailure, hTransient.reconciler.reconcileForCurrentUser())
+        assertTrue(hTransient.reconciler.reconcileForCurrentUser() is RemoteReconcileOutcome.Success)
+
+        // Case 4: non-transient binding failures (FreshAuthRequired, Unauthorized, persistent binding) -> SessionBindingBlocked.
+        for (err in listOf(AppError.DeviceSessionBindingRequired, AppError.FreshAuthRequired, AppError.Unauthorized)) {
+            val hBlocked = FakeHarness(userA, deviceId, serverNow, clock, config, edgeJson)
+            seedRemoteAlarm(hBlocked, version = 2, primaryTriggeredAt = null)
+            coEvery { hBlocked.api.reconcilePending(deviceId, listOf(alarmId)) } returns
+                AppResult.Failure(AppError.DeviceSessionBindingRequired)
+            coEvery { hBlocked.deviceRepo.attemptSingleSessionBinding(userA, deviceId) } returns
+                AppResult.Failure(err)
+
+            assertEquals(
+                "Expected SessionBindingBlocked for $err",
+                RemoteReconcileOutcome.SessionBindingBlocked,
+                hBlocked.reconciler.reconcileForCurrentUser(),
+            )
+        }
+
+        // Case 5: binding fails with DeviceRevokedOrInvalid AND marks store revoked -> STILL disarms and reports DeviceRevoked.
+        val hRevoked = FakeHarness(userA, deviceId, serverNow, clock, config, edgeJson)
+        seedRemoteAlarm(hRevoked, version = 2, primaryTriggeredAt = null)
+        coEvery { hRevoked.api.reconcilePending(deviceId, listOf(alarmId)) } returns
+            AppResult.Failure(AppError.DeviceSessionBindingRequired)
+        coEvery { hRevoked.deviceRepo.attemptSingleSessionBinding(userA, deviceId) } coAnswers {
+            hRevoked.identityStore.markRevoked(userA, deviceId, serverNow.toEpochMilli())
+            AppResult.Failure(AppError.DeviceRevokedOrInvalid)
+        }
+
+        val revokedOutcome = hRevoked.reconciler.reconcileForCurrentUser()
+        assertEquals(RemoteReconcileOutcome.DeviceRevoked, revokedOutcome)
+        assertFalse(hRevoked.alarms[alarmId]!!.enabled)
+        assertEquals(null, hRevoked.alarms[alarmId]!!.nextTriggerAtEpochMs)
+        assertTrue(hRevoked.alarms[alarmId]!!.requiresReconcileBeforeRing)
+        verify(atLeast = 1) { hRevoked.scheduler.cancelAllForAlarm(10) }
+        coVerify(exactly = 1) { hRevoked.deviceRepo.handleDeviceRevokedOrInvalid(userA, deviceId) }
+        coVerify(exactly = 0) { hRevoked.deviceRepo.ensureDeviceRegistered(any()) }
     }
 
     @Test
@@ -858,6 +965,27 @@ class RemoteAlarmReconcilerTest {
         val syncRetry = RemoteAlarmSyncWorker(ctx, params, reconciler2, outbox2, barrier, auth)
         assertEquals(ListenableWorker.Result.retry(), syncRetry.doWork())
         coVerify(exactly = 0) { outbox2.flushDueItems() }
+
+        // Retryable failure at MAX_RETRY_ATTEMPTS returns failure() instead of looping forever.
+        val exhaustedParams = mockk<WorkerParameters>(relaxed = true) {
+            every { runAttemptCount } returns RemoteAlarmSyncWorker.MAX_RETRY_ATTEMPTS - 1
+        }
+        val syncExhausted = RemoteAlarmSyncWorker(ctx, exhaustedParams, reconciler2, outbox2, barrier, auth)
+        assertEquals(ListenableWorker.Result.failure(), syncExhausted.doWork())
+
+        // SessionBindingBlocked and DeviceRevoked stop immediately with Result.success() (no retry storm, no outbox flush).
+        for (blocked in listOf(
+            RemoteReconcileOutcome.SessionBindingBlocked,
+            RemoteReconcileOutcome.DeviceRevoked,
+            RemoteReconcileOutcome.SkippedUnauthenticated,
+        )) {
+            val rBlocked = mockk<RemoteAlarmReconciler>()
+            val oBlocked = mockk<RemoteAlarmOutboxProcessor>()
+            coEvery { rBlocked.reconcileForCurrentUser() } returns blocked
+            val wBlocked = RemoteAlarmSyncWorker(ctx, params, rBlocked, oBlocked, barrier, auth)
+            assertEquals(ListenableWorker.Result.success(), wBlocked.doWork())
+            coVerify(exactly = 0) { oBlocked.flushDueItems() }
+        }
 
         // Outbox worker runs flush + 1 follow-up reconcile.
         val reconciler3 = mockk<RemoteAlarmReconciler>()
