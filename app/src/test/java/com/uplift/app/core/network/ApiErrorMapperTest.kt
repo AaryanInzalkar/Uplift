@@ -91,6 +91,7 @@ class ApiErrorMapperTest {
             "ALARM_PERMISSION_DENIED" to (403 to AppError.AlarmPermissionDenied),
             "CIRCLE_RELATIONSHIP_REQUIRED" to (403 to AppError.CircleRelationshipRequired),
             "DEVICE_REVOKED_OR_INVALID" to (403 to AppError.DeviceRevokedOrInvalid),
+            "DEVICE_SESSION_BINDING_REQUIRED" to (403 to AppError.DeviceSessionBindingRequired),
             "DEVICE_NOT_AUTHORIZED_FOR_ALARM" to (403 to AppError.DeviceNotAuthorizedForAlarm),
             "FRESH_AUTH_REQUIRED" to (403 to AppError.FreshAuthRequired),
             "RE_ENROLLMENT_AUTH_INVALID" to (403 to AppError.ReEnrollmentAuthInvalid),

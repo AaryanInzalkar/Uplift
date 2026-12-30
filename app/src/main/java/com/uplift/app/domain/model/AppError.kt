@@ -43,6 +43,7 @@ sealed interface AppError {
     data object AlarmPermissionDenied : AppError
     data object CircleRelationshipRequired : AppError
     data object DeviceRevokedOrInvalid : AppError
+    data object DeviceSessionBindingRequired : AppError
     data object DeviceNotAuthorizedForAlarm : AppError
     data object FreshAuthRequired : AppError
     data object ReEnrollmentAuthInvalid : AppError

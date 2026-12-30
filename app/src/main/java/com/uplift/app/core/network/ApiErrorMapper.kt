@@ -60,6 +60,7 @@ object ApiErrorMapper {
             "ALARM_PERMISSION_DENIED" -> AppError.AlarmPermissionDenied
             "CIRCLE_RELATIONSHIP_REQUIRED" -> AppError.CircleRelationshipRequired
             "DEVICE_REVOKED_OR_INVALID" -> AppError.DeviceRevokedOrInvalid
+            "DEVICE_SESSION_BINDING_REQUIRED" -> AppError.DeviceSessionBindingRequired
             "DEVICE_NOT_AUTHORIZED_FOR_ALARM" -> AppError.DeviceNotAuthorizedForAlarm
             "FRESH_AUTH_REQUIRED" -> AppError.FreshAuthRequired
             "RE_ENROLLMENT_AUTH_INVALID" -> AppError.ReEnrollmentAuthInvalid

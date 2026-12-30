@@ -34,9 +34,9 @@ interface EdgeFunctionTransport {
 
     /**
      * Narrowly scoped entrypoint reserved strictly for best-effort `register-device`
-     * `"revoke"` requests during logout/account-transition cleanup. Still enforces
-     * configured client, authenticated session, UTF-8 16,384-byte limit, and
-     * `action == "revoke"` payload verification.
+     * `"logout_revoke"` or `"revoke"` requests during logout/account-transition cleanup.
+     * Still enforces configured client, authenticated session, UTF-8 16,384-byte limit, and
+     * cleanup-action payload verification.
      */
     suspend fun postDeviceRevokeDuringCleanup(
         jsonBody: String,
@@ -117,7 +117,9 @@ class SupabaseEdgeFunctionTransport @Inject constructor(
     private fun isRevokeActionPayload(rawJson: String): Boolean = runCatching {
         val root = actionJson.parseToJsonElement(rawJson) as? JsonObject ?: return false
         val action = root["action"] as? JsonPrimitive ?: return false
-        action.isString && action.content.trim().equals("revoke", ignoreCase = true)
+        if (!action.isString) return false
+        val normalized = action.content.trim().lowercase()
+        normalized == "logout_revoke" || normalized == "revoke"
     }.getOrDefault(false)
 }
 

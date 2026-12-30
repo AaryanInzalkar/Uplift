@@ -77,6 +77,8 @@ fun AppError.toUserMessage(): String = when (this) {
         "You must share an active Circle to grant this permission."
     AppError.DeviceRevokedOrInvalid ->
         "This device is not authorized for this action."
+    AppError.DeviceSessionBindingRequired ->
+        "Your device session needs to be refreshed. Please try again or sign in again."
     AppError.DeviceNotAuthorizedForAlarm ->
         "This device is not authorized for this alarm."
     AppError.FreshAuthRequired ->

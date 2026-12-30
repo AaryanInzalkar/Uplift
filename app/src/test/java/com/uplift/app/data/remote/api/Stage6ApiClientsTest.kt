@@ -11,6 +11,8 @@ import com.uplift.app.data.remote.dto.ListRemoteAlarmsRequestDto
 import com.uplift.app.data.remote.dto.ListSenderAlarmsPageModeWire
 import com.uplift.app.data.remote.dto.ListSenderAlarmsPageRequestDto
 import com.uplift.app.data.remote.dto.ListSenderAlarmsPageResponseDto
+import com.uplift.app.data.remote.dto.LogoutRevokeDeviceRequestDto
+import com.uplift.app.data.remote.dto.RotateDeviceTokenRequestDto
 import com.uplift.app.data.remote.dto.SenderAlarmPageCursorDto
 import com.uplift.app.data.remote.dto.SenderRemoteAlarmPageItemDto
 import com.uplift.app.data.remote.dto.RegisterDeviceRequestDto
@@ -148,6 +150,99 @@ class Stage6ApiClientsTest {
         val revRes = api.revokeDevice(RevokeDeviceRequestDto(deviceId = deviceId, fcmToken = "tok_123"))
         assertTrue(revRes is AppResult.Success && revRes.data.revokedCount == 1)
         assertTrue(transport.lastCall().viaDeviceRevokeCleanupPath)
+    }
+
+    @Test
+    fun deviceRegistrationApi_rotateTokenSerializesExactAllowedKeysAndValidatesErrors() = runTest {
+        var scripted: AppResult<EdgeFunctionHttpResponse> = AppResult.Success(
+            EdgeFunctionHttpResponse(
+                200,
+                """{"device_id":"$deviceId","is_primary_alarm_device":false,"updated_at":"$ts"}""",
+            ),
+        )
+        val transport = FakeEdgeFunctionTransport { scripted }
+        val api = DeviceRegistrationApiImpl(transport, edgeJson)
+
+        val ok = api.rotateDeviceToken(
+            RotateDeviceTokenRequestDto(
+                deviceId = deviceId.uppercase(),
+                fcmToken = "  tok_rotated_123  ",
+                deviceName = "Pixel 9",
+                appVersion = "1.2.3",
+                osVersion = "16",
+                notificationsEnabled = true,
+                exactAlarmAvailable = false,
+            ),
+        )
+        assertTrue(ok is AppResult.Success && !ok.data.isPrimaryAlarmDevice)
+        val call = transport.lastCall()
+        assertEquals("register-device", call.functionName)
+        assertFalse(call.viaDeviceRevokeCleanupPath)
+        val json = call.bodyAsJsonObject()
+        assertEquals("rotate_token", json["action"]?.jsonPrimitive?.content)
+        assertEquals(deviceId, json["device_id"]?.jsonPrimitive?.content)
+        assertEquals("tok_rotated_123", json["fcm_token"]?.jsonPrimitive?.content)
+        assertEquals("Pixel 9", json["device_name"]?.jsonPrimitive?.content)
+        assertEquals("1.2.3", json["app_version"]?.jsonPrimitive?.content)
+        assertEquals("16", json["os_version"]?.jsonPrimitive?.content)
+        assertEquals(true, json["notifications_enabled"]?.jsonPrimitive?.boolean)
+        assertEquals(false, json["exact_alarm_available"]?.jsonPrimitive?.boolean)
+        assertFalse("rotate_token must never send platform", json.containsKey("platform"))
+        assertFalse("rotate_token must never send is_primary_alarm_device", json.containsKey("is_primary_alarm_device"))
+
+        // Validation rejects bad action, UUID, or blank token without hitting transport.
+        val beforeCalls = transport.calls.size
+        assertTrue(api.rotateDeviceToken(RotateDeviceTokenRequestDto(action = "register", deviceId = deviceId, fcmToken = "tok")) is AppResult.Failure)
+        assertTrue(api.rotateDeviceToken(RotateDeviceTokenRequestDto(deviceId = "bad-uuid", fcmToken = "tok")) is AppResult.Failure)
+        assertTrue(api.rotateDeviceToken(RotateDeviceTokenRequestDto(deviceId = deviceId, fcmToken = "   ")) is AppResult.Failure)
+        assertEquals(beforeCalls, transport.calls.size)
+
+        // Error propagation for session binding, revoked, and token collision.
+        scripted = AppResult.Failure(AppError.DeviceSessionBindingRequired)
+        assertEquals(
+            AppResult.Failure(AppError.DeviceSessionBindingRequired),
+            api.rotateDeviceToken(RotateDeviceTokenRequestDto(deviceId = deviceId, fcmToken = "tok")),
+        )
+        scripted = AppResult.Failure(AppError.DeviceRevokedOrInvalid)
+        assertEquals(
+            AppResult.Failure(AppError.DeviceRevokedOrInvalid),
+            api.rotateDeviceToken(RotateDeviceTokenRequestDto(deviceId = deviceId, fcmToken = "tok")),
+        )
+        scripted = AppResult.Failure(AppError.FcmTokenInUse)
+        assertEquals(
+            AppResult.Failure(AppError.FcmTokenInUse),
+            api.rotateDeviceToken(RotateDeviceTokenRequestDto(deviceId = deviceId, fcmToken = "tok")),
+        )
+    }
+
+    @Test
+    fun deviceRegistrationApi_logoutRevokeUsesCleanupPathAndValidatesInputs() = runTest {
+        val transport = FakeEdgeFunctionTransport {
+            AppResult.Success(EdgeFunctionHttpResponse(200, """{"revoked":true,"revoked_count":1}"""))
+        }
+        val api = DeviceRegistrationApiImpl(transport, edgeJson)
+
+        val res = api.logoutRevokeDevice(
+            LogoutRevokeDeviceRequestDto(
+                deviceId = deviceId.uppercase(),
+                fcmToken = "  tok_logout  ",
+            ),
+        )
+        assertTrue(res is AppResult.Success && res.data.revoked && res.data.revokedCount == 1)
+        val call = transport.lastCall()
+        assertEquals("register-device", call.functionName)
+        assertTrue(call.viaDeviceRevokeCleanupPath)
+        val json = call.bodyAsJsonObject()
+        assertEquals(setOf("action", "device_id", "fcm_token"), json.keys)
+        assertEquals("logout_revoke", json["action"]?.jsonPrimitive?.content)
+        assertEquals(deviceId, json["device_id"]?.jsonPrimitive?.content)
+        assertEquals("tok_logout", json["fcm_token"]?.jsonPrimitive?.content)
+
+        val callsBefore = transport.calls.size
+        assertTrue(api.logoutRevokeDevice(LogoutRevokeDeviceRequestDto(action = "revoke", deviceId = deviceId)) is AppResult.Failure)
+        assertTrue(api.logoutRevokeDevice(LogoutRevokeDeviceRequestDto(deviceId = null, fcmToken = "   ")) is AppResult.Failure)
+        assertTrue(api.logoutRevokeDevice(LogoutRevokeDeviceRequestDto(deviceId = "bad-id")) is AppResult.Failure)
+        assertEquals(callsBefore, transport.calls.size)
     }
 
     @Test
@@ -528,14 +623,22 @@ class Stage6ApiClientsTest {
 
         // postDeviceRevokeDuringCleanup rejects non-revoke actions & malformed JSON without reaching requireClient().
         assertTrue((cleanupTransport.postDeviceRevokeDuringCleanup("""{"action":"register"}""") as AppResult.Failure).error is AppError.Validation)
+        assertTrue((cleanupTransport.postDeviceRevokeDuringCleanup("""{"action":"rotate_token","device_id":"$deviceId","fcm_token":"t"}""") as AppResult.Failure).error is AppError.Validation)
+        assertTrue((cleanupTransport.postDeviceRevokeDuringCleanup("""{"action":"re_enroll","device_id":"$deviceId"}""") as AppResult.Failure).error is AppError.Validation)
         assertEquals(2, clientReachedCount)
         assertTrue((cleanupTransport.postDeviceRevokeDuringCleanup("""{bad-json""") as AppResult.Failure).error is AppError.Validation)
         assertEquals(2, clientReachedCount)
 
-        // Valid revoke passes cleanup gate and reaches client invocation exactly once.
+        // Valid logout_revoke and revoke both pass cleanup gate and reach client invocation.
+        val logoutRevokeReachedClient = cleanupTransport.postDeviceRevokeDuringCleanup(
+            """{"action":"logout_revoke","device_id":"$deviceId"}""",
+        ) as AppResult.Failure
+        assertTrue("Valid logout_revoke should pass cleanup check and reach client", logoutRevokeReachedClient.error is AppError.Unknown)
+        assertEquals(3, clientReachedCount)
+
         val revokeReachedClient = cleanupTransport.postDeviceRevokeDuringCleanup(validRevoke) as AppResult.Failure
         assertTrue("Valid revoke should pass cleanup check and reach client", revokeReachedClient.error is AppError.Unknown)
-        assertEquals(3, clientReachedCount)
+        assertEquals(4, clientReachedCount)
 
         // Still enforces configured, authenticated, and 16,384-byte limit during cleanup without reaching requireClient().
         val unconfiguredCleanup = SupabaseEdgeFunctionTransport(unconfiguredProvider, authedRepo, barrier(cleanupPending = true))
@@ -549,11 +652,11 @@ class Stage6ApiClientsTest {
             AppResult.Failure(AppError.Unauthorized),
             anonCleanup.postDeviceRevokeDuringCleanup(validRevoke),
         )
-        assertEquals(3, clientReachedCount)
+        assertEquals(4, clientReachedCount)
         val hugeRevoke = """{"action":"revoke","fcm_token":"${"x".repeat(RemoteApiValidators.MAX_BODY_BYTES)}"}"""
         val hugeRevokeRes = cleanupTransport.postDeviceRevokeDuringCleanup(hugeRevoke) as AppResult.Failure
         assertTrue(hugeRevokeRes.error is AppError.Validation)
-        assertEquals(3, clientReachedCount)
+        assertEquals(4, clientReachedCount)
     }
 
     @Test

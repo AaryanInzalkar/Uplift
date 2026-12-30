@@ -79,6 +79,34 @@ data class RegisterDeviceRequestDto(
 )
 
 @Serializable
+data class RotateDeviceTokenRequestDto(
+    val action: String = "rotate_token",
+    @SerialName("device_id")
+    val deviceId: String,
+    @SerialName("fcm_token")
+    val fcmToken: String,
+    @SerialName("device_name")
+    val deviceName: String? = null,
+    @SerialName("app_version")
+    val appVersion: String? = null,
+    @SerialName("os_version")
+    val osVersion: String? = null,
+    @SerialName("notifications_enabled")
+    val notificationsEnabled: Boolean? = null,
+    @SerialName("exact_alarm_available")
+    val exactAlarmAvailable: Boolean? = null,
+)
+
+@Serializable
+data class LogoutRevokeDeviceRequestDto(
+    val action: String = "logout_revoke",
+    @SerialName("device_id")
+    val deviceId: String? = null,
+    @SerialName("fcm_token")
+    val fcmToken: String? = null,
+)
+
+@Serializable
 data class RevokeDeviceRequestDto(
     val action: String = "revoke",
     @SerialName("fcm_token")
