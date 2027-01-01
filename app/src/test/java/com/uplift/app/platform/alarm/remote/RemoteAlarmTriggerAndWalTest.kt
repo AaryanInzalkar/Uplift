@@ -810,4 +810,59 @@ class RemoteAlarmTriggerAndWalTest {
         assertTrue(act is RemoteServiceActivationResult.ContinueRinging)
         assertTrue(exclusiveLockAcquiredDuringOutboxEnqueue)
     }
+
+    @Test
+    fun uiOnStartReconciliation_exactGranted_preservesSyncedRemoteAlarmAndReconcilesPersonal() = runTest {
+        val h = Harness(exactGranted = true)
+        h.seedRemote(id = alarm1, reqCode = 5, serverStatus = "scheduled", syncStatus = AlarmSyncStatus.SYNCED, requiresReconcile = false)
+        val personalTrigger = baseNow.plusSeconds(3600).atZone(java.time.ZoneId.systemDefault())
+        h.alarms["personal-1"] = LocalAlarmEntity.fromDomain(
+            LocalAlarm(
+                id = "personal-1", ownerUserId = userA, alarmRequestCode = 9, alarmType = AlarmType.PERSONAL,
+                hour = personalTrigger.hour, minute = personalTrigger.minute,
+                scheduledDateIso = personalTrigger.toLocalDate().toString(), timezoneId = personalTrigger.zone.id,
+                nextTriggerAtEpochMs = personalTrigger.toInstant().toEpochMilli(), enabled = true,
+                schedulingPrecision = SchedulingPrecision.EXACT, status = AlarmStatus.SCHEDULED,
+                createdAtEpochMs = baseNow.toEpochMilli(), updatedAtEpochMs = baseNow.toEpochMilli(),
+            ),
+        )
+
+        h.coordinator.reconcileAllEnabledAlarms(triggerAction = null)
+
+        // Confirmed SYNCED remote alarm stays armed offline.
+        assertEquals(false, h.alarms[alarm1]?.requiresReconcileBeforeRing)
+        assertEquals("scheduled", h.alarms[alarm1]?.serverStatus)
+        verify(exactly = 0) { h.scheduler.cancelAllForAlarm(5) }
+        coVerify(exactly = 0) { h.syncScheduler.enqueueReconcileAndFlushForUser(any(), any()) }
+        // Stage 5 personal alarm reconciliation remains untouched.
+        verify(exactly = 1) { h.scheduler.scheduleAlarmTrigger("personal-1", 9, AlarmInstanceKind.PRIMARY, any(), false, 0) }
+    }
+
+    @Test
+    fun uiOnStartReconciliation_exactRevoked_andSystemBroadcasts_stillDisarmRemoteAlarms() = runTest {
+        // 1. UI ON_START with exact-alarm permission revoked -> disarms remote alarm & reports capability change.
+        val hRevokedPerm = Harness(exactGranted = false)
+        hRevokedPerm.seedRemote(id = alarm1, reqCode = 5, serverStatus = "scheduled", syncStatus = AlarmSyncStatus.SYNCED, requiresReconcile = false)
+        hRevokedPerm.coordinator.reconcileAllEnabledAlarms(triggerAction = null)
+        assertEquals(true, hRevokedPerm.alarms[alarm1]?.requiresReconcileBeforeRing)
+        verify(atLeast = 1) { hRevokedPerm.scheduler.cancelAllForAlarm(5) }
+        coVerify(exactly = 1) { hRevokedPerm.deviceRepo.ensureDeviceRegistered(DeviceRegistrationReason.CAPABILITY_CHANGED) }
+
+        // 2. Actual system broadcast (TIME_SET) with exact permission granted -> still disarms & enqueues reconcile.
+        val hTimeSet = Harness(exactGranted = true)
+        hTimeSet.seedRemote(id = alarm2, reqCode = 6, serverStatus = "scheduled", syncStatus = AlarmSyncStatus.SYNCED, requiresReconcile = false)
+        hTimeSet.coordinator.reconcileAllEnabledAlarms(triggerAction = android.content.Intent.ACTION_TIME_CHANGED)
+        assertEquals(true, hTimeSet.alarms[alarm2]?.requiresReconcileBeforeRing)
+        verify(atLeast = 1) { hTimeSet.scheduler.cancelAllForAlarm(6) }
+        coVerify(exactly = 1) {
+            hTimeSet.syncScheduler.enqueueReconcileAndFlushForUser(userA, android.content.Intent.ACTION_TIME_CHANGED)
+        }
+
+        // 3. PENDING_SYNC remote alarm remains unringable across UI ON_START.
+        val hPending = Harness(exactGranted = true)
+        hPending.seedRemote(id = alarm1, reqCode = 5, serverStatus = "pending_device", syncStatus = AlarmSyncStatus.PENDING_SYNC, requiresReconcile = true)
+        hPending.coordinator.reconcileAllEnabledAlarms(triggerAction = null)
+        assertEquals(true, hPending.alarms[alarm1]?.requiresReconcileBeforeRing)
+        assertEquals(false, hPending.delegate.canTriggerRemoteAlarmPreCheck(alarm1, AlarmInstanceKind.PRIMARY))
+    }
 }

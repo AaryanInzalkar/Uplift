@@ -13,7 +13,9 @@ import com.uplift.app.platform.alarm.AndroidAlarmPermissionChecker
 import com.uplift.app.platform.alarm.AndroidAlarmRingingPresenter
 import com.uplift.app.platform.alarm.AndroidAlarmScheduler
 import com.uplift.app.platform.alarm.remote.AccountWorkCleanupHook
+import com.uplift.app.platform.alarm.remote.DefaultRecipientAlarmForegroundSyncTrigger
 import com.uplift.app.platform.alarm.remote.DefaultSenderAlarmForegroundRefreshTrigger
+import com.uplift.app.platform.alarm.remote.RecipientAlarmForegroundSyncTrigger
 import com.uplift.app.platform.alarm.remote.RemoteAlarmSyncScheduler
 import com.uplift.app.platform.alarm.remote.SenderAlarmForegroundRefreshTrigger
 import com.uplift.app.platform.alarm.remote.SenderAlarmRefreshScheduler
@@ -88,4 +90,10 @@ abstract class AlarmModule {
     abstract fun bindSenderAlarmForegroundRefreshTrigger(
         impl: DefaultSenderAlarmForegroundRefreshTrigger,
     ): SenderAlarmForegroundRefreshTrigger
+
+    @Binds
+    @Singleton
+    abstract fun bindRecipientAlarmForegroundSyncTrigger(
+        impl: DefaultRecipientAlarmForegroundSyncTrigger,
+    ): RecipientAlarmForegroundSyncTrigger
 }

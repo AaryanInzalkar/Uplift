@@ -655,10 +655,20 @@ class AlarmTriggerCoordinator @Inject constructor(
             presenter.postExactPermissionRevokedNotification(downgradedFromExact)
         }
 
-        // REMOTE alarms: NEVER rearm or ring offline; disarm and defer to authoritative server reconcile.
-        remoteLifecycleDelegate?.handleRemoteSystemReconciliationOffline(
-            ownerUserId = activeUserId,
-            triggerAction = triggerAction,
-        )
+        // REMOTE alarms: NEVER rearm or ring offline; defer to authoritative server reconcile.
+        // Only invoke destructive offline disarm for actual system broadcasts (triggerAction != null)
+        // or when exact-alarm permission has been revoked (!exactGranted). Ordinary UI ON_START
+        // calls (triggerAction == null && exactGranted) must not disarm confirmed SYNCED alarms offline.
+        if (triggerAction != null) {
+            remoteLifecycleDelegate?.handleRemoteSystemReconciliationOffline(
+                ownerUserId = activeUserId,
+                triggerAction = triggerAction,
+            )
+        } else if (!exactGranted) {
+            remoteLifecycleDelegate?.handleRemoteSystemReconciliationOffline(
+                ownerUserId = activeUserId,
+                triggerAction = RemoteAlarmLifecycleDelegate.ACTION_EXACT_ALARM_STATE_CHANGED,
+            )
+        }
     }
 }
