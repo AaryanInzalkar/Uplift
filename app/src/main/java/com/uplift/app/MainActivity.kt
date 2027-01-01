@@ -17,6 +17,8 @@ import com.uplift.app.domain.repository.AuthRepository
 import com.uplift.app.domain.repository.DeviceRegistrationReason
 import com.uplift.app.domain.repository.DeviceRepository
 import com.uplift.app.platform.alarm.AlarmActions
+import com.uplift.app.platform.alarm.remote.RecipientAlarmForegroundSyncTrigger
+import com.uplift.app.platform.alarm.remote.RecipientForegroundSyncReason
 import com.uplift.app.platform.alarm.remote.SenderAlarmForegroundRefreshTrigger
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
@@ -51,6 +53,9 @@ class MainActivity : ComponentActivity() {
     lateinit var senderAlarmForegroundRefreshTrigger: SenderAlarmForegroundRefreshTrigger
 
     @Inject
+    lateinit var recipientAlarmForegroundSyncTrigger: RecipientAlarmForegroundSyncTrigger
+
+    @Inject
     @Named("applicationScope")
     lateinit var applicationScope: CoroutineScope
 
@@ -68,6 +73,7 @@ class MainActivity : ComponentActivity() {
                         deviceRepository.ensureDeviceRegistered(DeviceRegistrationReason.ON_START)
                     }
                     senderAlarmForegroundRefreshTrigger.triggerAsync()
+                    recipientAlarmForegroundSyncTrigger.triggerAsync(RecipientForegroundSyncReason.APP_FOREGROUND)
                 }
             },
         )

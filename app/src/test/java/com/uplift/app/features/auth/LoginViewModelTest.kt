@@ -9,6 +9,8 @@ import com.uplift.app.domain.model.UserProfile
 import com.uplift.app.domain.repository.AuthRepository
 import com.uplift.app.domain.repository.DeviceRepository
 import com.uplift.app.domain.repository.ProfileRepository
+import com.uplift.app.platform.alarm.remote.RecipientAlarmForegroundSyncTrigger
+import com.uplift.app.platform.alarm.remote.RecipientForegroundSyncReason
 import com.uplift.app.platform.alarm.remote.SenderAlarmForegroundRefreshTrigger
 import io.mockk.coEvery
 import io.mockk.every
@@ -65,6 +67,7 @@ class LoginViewModelTest {
     @Test
     fun invalidEmailAndEmptyPassword_showFieldErrorsWithoutSubmitting() = runTest {
         val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
+        val recipientTrigger = mockk<RecipientAlarmForegroundSyncTrigger>(relaxed = true)
         val vm = LoginViewModel(
             authRepository = mockk(relaxed = true),
             profileRepository = mockk(relaxed = true),
@@ -74,6 +77,7 @@ class LoginViewModelTest {
                 AccountCleanupStage.entries.associateWith { {} },
             ),
             senderAlarmForegroundRefreshTrigger = trigger,
+            recipientAlarmForegroundSyncTrigger = recipientTrigger,
         )
         vm.onEmailChanged("invalid")
         vm.submit()
@@ -81,6 +85,7 @@ class LoginViewModelTest {
         assertNotNull(vm.uiState.value.emailError)
         assertNotNull(vm.uiState.value.passwordError)
         verify(exactly = 0) { trigger.triggerAsync() }
+        verify(exactly = 0) { recipientTrigger.triggerAsync(any()) }
     }
 
     @Test
@@ -90,6 +95,7 @@ class LoginViewModelTest {
             AppResult.Failure(AppError.EmailNotVerified)
 
         val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
+        val recipientTrigger = mockk<RecipientAlarmForegroundSyncTrigger>(relaxed = true)
         val vm = LoginViewModel(
             authRepository = authRepo,
             profileRepository = mockk(relaxed = true),
@@ -99,6 +105,7 @@ class LoginViewModelTest {
                 AccountCleanupStage.entries.associateWith { {} },
             ),
             senderAlarmForegroundRefreshTrigger = trigger,
+            recipientAlarmForegroundSyncTrigger = recipientTrigger,
         )
         vm.onEmailChanged("alice@example.com")
         vm.onPasswordChanged("password123")
@@ -109,6 +116,7 @@ class LoginViewModelTest {
         assertEquals("alice@example.com", vm.uiState.value.email)
         assertEquals("password123", vm.uiState.value.password)
         verify(exactly = 0) { trigger.triggerAsync() }
+        verify(exactly = 0) { recipientTrigger.triggerAsync(any()) }
     }
 
     @Test
@@ -136,6 +144,9 @@ class LoginViewModelTest {
         val trigger = mockk<SenderAlarmForegroundRefreshTrigger> {
             every { triggerAsync() } answers { events += "trigger_async" }
         }
+        val recipientTrigger = mockk<RecipientAlarmForegroundSyncTrigger> {
+            every { triggerAsync(RecipientForegroundSyncReason.AUTH_READY) } answers { events += "recipient_auth_ready" }
+        }
 
         val vm = LoginViewModel(
             authRepository = authRepo,
@@ -146,6 +157,7 @@ class LoginViewModelTest {
                 AccountCleanupStage.entries.associateWith { {} },
             ),
             senderAlarmForegroundRefreshTrigger = trigger,
+            recipientAlarmForegroundSyncTrigger = recipientTrigger,
         )
         vm.onEmailChanged("alice@example.com")
         vm.onPasswordChanged("password123")
@@ -153,7 +165,7 @@ class LoginViewModelTest {
         advanceUntilIdle()
 
         assertEquals(LoginDestination.Home, vm.destination.value)
-        assertEquals(listOf("barrier_ready", "trigger_async"), events)
+        assertEquals(listOf("barrier_ready", "trigger_async", "recipient_auth_ready"), events)
     }
 
     @Test
@@ -173,6 +185,7 @@ class LoginViewModelTest {
         coEvery { authRepo.signInWithEmail("alice@example.com", "password123") } returns
             AppResult.Success("u1")
         val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
+        val recipientTrigger = mockk<RecipientAlarmForegroundSyncTrigger>(relaxed = true)
 
         val vm = LoginViewModel(
             authRepository = authRepo,
@@ -180,6 +193,7 @@ class LoginViewModelTest {
             deviceRepository = mockk(relaxed = true),
             accountTransitionBarrier = barrier,
             senderAlarmForegroundRefreshTrigger = trigger,
+            recipientAlarmForegroundSyncTrigger = recipientTrigger,
         )
         vm.onEmailChanged("alice@example.com")
         vm.onPasswordChanged("password123")
@@ -189,6 +203,7 @@ class LoginViewModelTest {
         assertEquals("Unable to clear previous account data. Please try again.", vm.uiState.value.generalError)
         assertEquals(null, vm.destination.value)
         verify(exactly = 0) { trigger.triggerAsync() }
+        verify(exactly = 0) { recipientTrigger.triggerAsync(any()) }
     }
 
     @Test
@@ -197,6 +212,7 @@ class LoginViewModelTest {
         coEvery { authRepo.signInWithEmail("alice@example.com", "wrong-pass") } returns
             AppResult.Failure(AppError.InvalidCredentials)
         val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
+        val recipientTrigger = mockk<RecipientAlarmForegroundSyncTrigger>(relaxed = true)
 
         val vm = LoginViewModel(
             authRepository = authRepo,
@@ -207,6 +223,7 @@ class LoginViewModelTest {
                 AccountCleanupStage.entries.associateWith { {} },
             ),
             senderAlarmForegroundRefreshTrigger = trigger,
+            recipientAlarmForegroundSyncTrigger = recipientTrigger,
         )
         vm.onEmailChanged("alice@example.com")
         vm.onPasswordChanged("wrong-pass")
@@ -216,5 +233,6 @@ class LoginViewModelTest {
         assertNotNull(vm.uiState.value.generalError)
         assertEquals(null, vm.destination.value)
         verify(exactly = 0) { trigger.triggerAsync() }
+        verify(exactly = 0) { recipientTrigger.triggerAsync(any()) }
     }
 }

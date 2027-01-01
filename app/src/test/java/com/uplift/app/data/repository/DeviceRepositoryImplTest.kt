@@ -20,17 +20,26 @@ import com.uplift.app.domain.repository.AuthRepository
 import com.uplift.app.domain.repository.DeviceRegistrationReason
 import com.uplift.app.domain.repository.DeviceSessionStatus
 import com.uplift.app.platform.alarm.AlarmPermissionChecker
+import com.uplift.app.platform.alarm.remote.RecipientAlarmForegroundSyncTrigger
+import com.uplift.app.platform.alarm.remote.RecipientForegroundSyncReason
 import io.github.jan.supabase.SupabaseClient
 import io.github.jan.supabase.auth.SignOutScope
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonPrimitive
@@ -138,6 +147,7 @@ class DeviceRepositoryImplTest {
                 ),
             )
         },
+        recipientTrigger: RecipientAlarmForegroundSyncTrigger = mockk(relaxed = true),
     ) {
         val prefs = InMemorySharedPreferences()
         val store = SharedPrefsDeviceIdentityStore(prefs)
@@ -172,6 +182,7 @@ class DeviceRepositoryImplTest {
             deviceEnvironmentProvider = envProvider,
             clock = fixedClock,
             applicationScope = scope.backgroundScope,
+            recipientAlarmForegroundSyncTrigger = recipientTrigger,
         )
     }
 
@@ -525,6 +536,7 @@ class DeviceRepositoryImplTest {
             },
             clock = fixedClock,
             applicationScope = backgroundScope,
+            recipientAlarmForegroundSyncTrigger = mockk(relaxed = true),
         )
 
         repo.ensureDeviceRegistered(DeviceRegistrationReason.COLD_START)
@@ -889,6 +901,7 @@ class DeviceRepositoryImplTest {
             },
             clock = fixedClock,
             applicationScope = backgroundScope,
+            recipientAlarmForegroundSyncTrigger = mockk(relaxed = true),
         )
 
         val regA = async { repo.ensureDeviceRegistered(DeviceRegistrationReason.COLD_START) }
@@ -1173,5 +1186,140 @@ class DeviceRepositoryImplTest {
         assertEquals(AppResult.Failure(AppError.Unauthorized), inFlight.await())
         assertNull(h.store.getIdentity())
         assertEquals(DeviceSessionStatus.Unregistered, h.repo.deviceSessionStatus.value)
+    }
+
+    @Test
+    fun deviceReady_triggersAfterNewIdentity_replacement_andReEnrollment_outsideRegistrationMutex() = runTest {
+        var returnedDeviceId = device1
+        var locksReleasedDuringCallback = false
+        var persistedIdDuringCallback: String? = null
+        val ioScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        try {
+            val trigger = mockk<RecipientAlarmForegroundSyncTrigger>(relaxed = true)
+            val h = TestHarness(
+                scope = this,
+                currentUser = userA,
+                handler = { _, _ ->
+                    AppResult.Success(
+                        EdgeFunctionHttpResponse(
+                            200,
+                            """{"device_id":"$returnedDeviceId","is_primary_alarm_device":true,"updated_at":"$ts"}""",
+                        ),
+                    )
+                },
+                recipientTrigger = trigger,
+            )
+            val realRepo = DeviceRepositoryImpl(
+                clientProvider = h.clientProvider,
+                authRepository = h.authRepo,
+                accountTransitionBarrier = h.barrier,
+                deviceRegistrationApi = h.api,
+                deviceIdentityStore = h.store,
+                fcmTokenProvider = h.tokenProvider,
+                alarmPermissionChecker = h.permissionChecker,
+                deviceEnvironmentProvider = h.envProvider,
+                clock = fixedClock,
+                applicationScope = ioScope,
+                recipientAlarmForegroundSyncTrigger = trigger,
+            )
+            // Proves BOTH registrationMutex and cleanupPersistenceLock are released before DEVICE_READY fires:
+            // if either lock were still held, the probe inside triggerAsync would block past the 2s timeout.
+            every { trigger.triggerAsync(RecipientForegroundSyncReason.DEVICE_READY) } answers {
+                persistedIdDuringCallback = h.store.getForUser(userA)?.deviceId
+                locksReleasedDuringCallback = runBlocking(Dispatchers.IO) {
+                    withTimeout(2_000L) {
+                        val cleanupFree = h.barrier.withCleanAccountFence(
+                            expectedUserId = userA,
+                            expectedGeneration = h.barrier.currentTransitionGeneration(),
+                        ) { true } == true
+                        val registrationFree =
+                            realRepo.ensureDeviceRegistered(DeviceRegistrationReason.ON_START) is AppResult.Success
+                        cleanupFree && registrationFree
+                    }
+                }
+            }
+
+            // 1. Initial registration creates device1 -> triggers DEVICE_READY after persist + lock release.
+            assertTrue(realRepo.ensureDeviceRegistered(DeviceRegistrationReason.COLD_START) is AppResult.Success)
+            assertEquals(device1, persistedIdDuringCallback)
+            assertTrue("Both locks must be released before DEVICE_READY fires", locksReleasedDuringCallback)
+            verify(exactly = 1) { trigger.triggerAsync(RecipientForegroundSyncReason.DEVICE_READY) }
+
+            // 2. Unchanged ON_START skip -> zero additional DEVICE_READY calls.
+            assertTrue(realRepo.ensureDeviceRegistered(DeviceRegistrationReason.ON_START) is AppResult.Success)
+            verify(exactly = 1) { trigger.triggerAsync(RecipientForegroundSyncReason.DEVICE_READY) }
+
+            // 3. Same deviceId metadata refresh -> zero additional DEVICE_READY calls.
+            h.notifEnabled = false
+            assertTrue(realRepo.ensureDeviceRegistered(DeviceRegistrationReason.CAPABILITY_CHANGED) is AppResult.Success)
+            verify(exactly = 1) { trigger.triggerAsync(RecipientForegroundSyncReason.DEVICE_READY) }
+
+            // 4. Same deviceId token rotation -> zero additional DEVICE_READY calls.
+            assertTrue(realRepo.onFcmTokenRotated("rotated_same_device_tok") is AppResult.Success)
+            verify(exactly = 1) { trigger.triggerAsync(RecipientForegroundSyncReason.DEVICE_READY) }
+
+            // 5. Device identity replacement (server returns device2) -> triggers DEVICE_READY once more.
+            returnedDeviceId = device2
+            h.exactEnabled = false
+            locksReleasedDuringCallback = false
+            assertTrue(realRepo.ensureDeviceRegistered(DeviceRegistrationReason.CAPABILITY_CHANGED) is AppResult.Success)
+            assertEquals(device2, persistedIdDuringCallback)
+            assertTrue(locksReleasedDuringCallback)
+            verify(exactly = 2) { trigger.triggerAsync(RecipientForegroundSyncReason.DEVICE_READY) }
+
+            // 6. Revoked device re-enrollment -> active identity was cleared on revoke, so triggers DEVICE_READY.
+            h.store.markRevoked(userA, device2, Instant.parse(ts).toEpochMilli())
+            locksReleasedDuringCallback = false
+            assertTrue(realRepo.reEnrollRevokedDevice(device2, "d".repeat(64), "reenroll_tok") is AppResult.Success)
+            assertEquals(device2, persistedIdDuringCallback)
+            assertTrue(locksReleasedDuringCallback)
+            verify(exactly = 3) { trigger.triggerAsync(RecipientForegroundSyncReason.DEVICE_READY) }
+        } finally {
+            ioScope.cancel()
+        }
+    }
+
+    @Test
+    fun deviceReady_doesNotTriggerOnFailureRevokedOrCleanupSwitch() = runTest {
+        val trigger = mockk<RecipientAlarmForegroundSyncTrigger>(relaxed = true)
+        val failHarness = TestHarness(
+            scope = this,
+            currentUser = userA,
+            handler = { _, _ -> AppResult.Failure(AppError.NetworkUnavailable) },
+            recipientTrigger = trigger,
+        )
+        assertTrue(failHarness.repo.ensureDeviceRegistered(DeviceRegistrationReason.COLD_START) is AppResult.Failure)
+        verify(exactly = 0) { trigger.triggerAsync(any()) }
+
+        // Revoked device skips without calling DEVICE_READY.
+        failHarness.store.markRevoked(userA, device1, Instant.parse(ts).toEpochMilli())
+        assertEquals(
+            AppResult.Failure(AppError.DeviceRevokedOrInvalid),
+            failHarness.repo.ensureDeviceRegistered(DeviceRegistrationReason.POST_AUTH),
+        )
+        verify(exactly = 0) { trigger.triggerAsync(any()) }
+
+        // Mid-flight cleanup prevents both persistence and DEVICE_READY.
+        val gate = CompletableDeferred<Unit>()
+        val cleanupHarness = TestHarness(
+            scope = this,
+            currentUser = userA,
+            handler = { _, _ ->
+                gate.await()
+                AppResult.Success(
+                    EdgeFunctionHttpResponse(
+                        200,
+                        """{"device_id":"$device1","is_primary_alarm_device":true,"updated_at":"$ts"}""",
+                    ),
+                )
+            },
+            recipientTrigger = trigger,
+        )
+        val inFlight = async { cleanupHarness.repo.ensureDeviceRegistered(DeviceRegistrationReason.COLD_START) }
+        runCurrent()
+        cleanupHarness.barrierStore.isCleanupInProgress = true
+        gate.complete(Unit)
+        assertEquals(AppResult.Failure(AppError.Unauthorized), inFlight.await())
+        verify(exactly = 0) { trigger.triggerAsync(any()) }
     }
 }

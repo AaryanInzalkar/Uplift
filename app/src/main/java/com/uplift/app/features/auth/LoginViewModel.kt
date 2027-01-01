@@ -10,6 +10,8 @@ import com.uplift.app.domain.repository.AuthRepository
 import com.uplift.app.domain.repository.DeviceRepository
 import com.uplift.app.domain.repository.ProfileRepository
 import com.uplift.app.domain.validation.AuthValidators
+import com.uplift.app.platform.alarm.remote.RecipientAlarmForegroundSyncTrigger
+import com.uplift.app.platform.alarm.remote.RecipientForegroundSyncReason
 import com.uplift.app.platform.alarm.remote.SenderAlarmForegroundRefreshTrigger
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -44,6 +46,7 @@ class LoginViewModel @Inject constructor(
     private val deviceRepository: DeviceRepository,
     private val accountTransitionBarrier: AccountTransitionBarrier,
     private val senderAlarmForegroundRefreshTrigger: SenderAlarmForegroundRefreshTrigger,
+    private val recipientAlarmForegroundSyncTrigger: RecipientAlarmForegroundSyncTrigger,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(LoginUiState())
@@ -114,6 +117,7 @@ class LoginViewModel @Inject constructor(
 
                     launch { deviceRepository.registerCurrentDevice() }
                     senderAlarmForegroundRefreshTrigger.triggerAsync()
+                    recipientAlarmForegroundSyncTrigger.triggerAsync(RecipientForegroundSyncReason.AUTH_READY)
 
                     val next = when (val profileResult = profileRepository.fetchProfile(userId)) {
                         is AppResult.Success -> when {

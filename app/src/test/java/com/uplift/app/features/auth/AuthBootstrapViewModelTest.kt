@@ -10,6 +10,8 @@ import com.uplift.app.domain.model.UserProfile
 import com.uplift.app.domain.repository.AuthRepository
 import com.uplift.app.domain.repository.DeviceRepository
 import com.uplift.app.domain.repository.ProfileRepository
+import com.uplift.app.platform.alarm.remote.RecipientAlarmForegroundSyncTrigger
+import com.uplift.app.platform.alarm.remote.RecipientForegroundSyncReason
 import com.uplift.app.platform.alarm.remote.SenderAlarmForegroundRefreshTrigger
 import io.mockk.coEvery
 import io.mockk.every
@@ -72,17 +74,20 @@ class AuthBootstrapViewModelTest {
             },
         )
         val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
+        val recipientTrigger = mockk<RecipientAlarmForegroundSyncTrigger>(relaxed = true)
         val vm = AuthBootstrapViewModel(
             authRepository = mockk(relaxed = true),
             profileRepository = mockk(relaxed = true),
             deviceRepository = mockk(relaxed = true),
             accountTransitionBarrier = barrier,
             senderAlarmForegroundRefreshTrigger = trigger,
+            recipientAlarmForegroundSyncTrigger = recipientTrigger,
         )
 
         advanceUntilIdle()
         assertEquals(BootstrapState.BlockedByCleanup, vm.state.value)
         verify(exactly = 0) { trigger.triggerAsync() }
+        verify(exactly = 0) { recipientTrigger.triggerAsync(any()) }
     }
 
     @Test
@@ -96,17 +101,20 @@ class AuthBootstrapViewModelTest {
         coEvery { authRepo.restoreSession() } returns AppResult.Success(null)
 
         val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
+        val recipientTrigger = mockk<RecipientAlarmForegroundSyncTrigger>(relaxed = true)
         val vm = AuthBootstrapViewModel(
             authRepository = authRepo,
             profileRepository = mockk(relaxed = true),
             deviceRepository = mockk(relaxed = true),
             accountTransitionBarrier = barrier,
             senderAlarmForegroundRefreshTrigger = trigger,
+            recipientAlarmForegroundSyncTrigger = recipientTrigger,
         )
 
         advanceUntilIdle()
         assertEquals(BootstrapState.GoToWelcome, vm.state.value)
         verify(exactly = 0) { trigger.triggerAsync() }
+        verify(exactly = 0) { recipientTrigger.triggerAsync(any()) }
     }
 
     @Test
@@ -128,17 +136,20 @@ class AuthBootstrapViewModelTest {
         )
 
         val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
+        val recipientTrigger = mockk<RecipientAlarmForegroundSyncTrigger>(relaxed = true)
         val vm = AuthBootstrapViewModel(
             authRepository = authRepo,
             profileRepository = profileRepo,
             deviceRepository = mockk(relaxed = true),
             accountTransitionBarrier = barrier,
             senderAlarmForegroundRefreshTrigger = trigger,
+            recipientAlarmForegroundSyncTrigger = recipientTrigger,
         )
 
         advanceUntilIdle()
         assertEquals(BootstrapState.GoToProfileSetup, vm.state.value)
         verify(exactly = 1) { trigger.triggerAsync() }
+        verify(exactly = 1) { recipientTrigger.triggerAsync(RecipientForegroundSyncReason.AUTH_READY) }
     }
 
     @Test
@@ -151,12 +162,14 @@ class AuthBootstrapViewModelTest {
         every { authRepo.isConfigured } returns false
 
         val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
+        val recipientTrigger = mockk<RecipientAlarmForegroundSyncTrigger>(relaxed = true)
         val vm = AuthBootstrapViewModel(
             authRepository = authRepo,
             profileRepository = mockk(relaxed = true),
             deviceRepository = mockk(relaxed = true),
             accountTransitionBarrier = barrier,
             senderAlarmForegroundRefreshTrigger = trigger,
+            recipientAlarmForegroundSyncTrigger = recipientTrigger,
         )
 
         advanceUntilIdle()
@@ -166,6 +179,7 @@ class AuthBootstrapViewModelTest {
             (vm.state.value as BootstrapState.Error).message,
         )
         verify(exactly = 0) { trigger.triggerAsync() }
+        verify(exactly = 0) { recipientTrigger.triggerAsync(any()) }
     }
 
     @Test
@@ -189,10 +203,12 @@ class AuthBootstrapViewModelTest {
         )
 
         val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
-        val vm = AuthBootstrapViewModel(authRepo, profileRepo, deviceRepo, barrier, trigger)
+        val recipientTrigger = mockk<RecipientAlarmForegroundSyncTrigger>(relaxed = true)
+        val vm = AuthBootstrapViewModel(authRepo, profileRepo, deviceRepo, barrier, trigger, recipientTrigger)
         advanceUntilIdle()
         assertEquals(BootstrapState.GoToHome, vm.state.value)
         verify(exactly = 1) { trigger.triggerAsync() }
+        verify(exactly = 1) { recipientTrigger.triggerAsync(RecipientForegroundSyncReason.AUTH_READY) }
     }
 
     @Test
@@ -212,6 +228,7 @@ class AuthBootstrapViewModelTest {
         every { authRepo.isConfigured } returns true
         coEvery { authRepo.restoreSession() } returns AppResult.Success("u1")
         val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
+        val recipientTrigger = mockk<RecipientAlarmForegroundSyncTrigger>(relaxed = true)
 
         val vm = AuthBootstrapViewModel(
             authRepository = authRepo,
@@ -219,11 +236,13 @@ class AuthBootstrapViewModelTest {
             deviceRepository = mockk(relaxed = true),
             accountTransitionBarrier = barrier,
             senderAlarmForegroundRefreshTrigger = trigger,
+            recipientAlarmForegroundSyncTrigger = recipientTrigger,
         )
 
         advanceUntilIdle()
         assertEquals(BootstrapState.BlockedByCleanup, vm.state.value)
         verify(exactly = 0) { trigger.triggerAsync() }
+        verify(exactly = 0) { recipientTrigger.triggerAsync(any()) }
     }
 
     @Test
@@ -236,6 +255,7 @@ class AuthBootstrapViewModelTest {
         every { authRepo.isConfigured } returns true
         coEvery { authRepo.restoreSession() } returns AppResult.Failure(AppError.NetworkUnavailable)
         val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
+        val recipientTrigger = mockk<RecipientAlarmForegroundSyncTrigger>(relaxed = true)
 
         val vm = AuthBootstrapViewModel(
             authRepository = authRepo,
@@ -243,11 +263,13 @@ class AuthBootstrapViewModelTest {
             deviceRepository = mockk(relaxed = true),
             accountTransitionBarrier = barrier,
             senderAlarmForegroundRefreshTrigger = trigger,
+            recipientAlarmForegroundSyncTrigger = recipientTrigger,
         )
 
         advanceUntilIdle()
         assertTrue(vm.state.value is BootstrapState.Error)
         verify(exactly = 0) { trigger.triggerAsync() }
+        verify(exactly = 0) { recipientTrigger.triggerAsync(any()) }
     }
 
     @Test
@@ -279,6 +301,9 @@ class AuthBootstrapViewModelTest {
         val trigger = mockk<SenderAlarmForegroundRefreshTrigger> {
             every { triggerAsync() } answers { events += "trigger_async" }
         }
+        val recipientTrigger = mockk<RecipientAlarmForegroundSyncTrigger> {
+            every { triggerAsync(RecipientForegroundSyncReason.AUTH_READY) } answers { events += "recipient_auth_ready" }
+        }
 
         val vm = AuthBootstrapViewModel(
             authRepository = authRepo,
@@ -286,10 +311,11 @@ class AuthBootstrapViewModelTest {
             deviceRepository = mockk(relaxed = true),
             accountTransitionBarrier = barrier,
             senderAlarmForegroundRefreshTrigger = trigger,
+            recipientAlarmForegroundSyncTrigger = recipientTrigger,
         )
 
         advanceUntilIdle()
         assertEquals(BootstrapState.GoToHome, vm.state.value)
-        assertEquals(listOf("barrier_ready", "trigger_async"), events)
+        assertEquals(listOf("barrier_ready", "trigger_async", "recipient_auth_ready"), events)
     }
 }

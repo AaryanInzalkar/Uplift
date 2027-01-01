@@ -943,6 +943,7 @@ class SenderAlarmForegroundRefreshTriggerTest {
                 deviceEnvironmentProvider = envProvider,
                 clock = h.wallClock,
                 applicationScope = h.appScope,
+                recipientAlarmForegroundSyncTrigger = mockk(relaxed = true),
             )
             val trigger = h.newTrigger()
 

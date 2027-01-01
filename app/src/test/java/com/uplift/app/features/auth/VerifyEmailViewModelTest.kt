@@ -12,6 +12,8 @@ import com.uplift.app.domain.model.UserProfile
 import com.uplift.app.domain.repository.AuthRepository
 import com.uplift.app.domain.repository.ProfileRepository
 import com.uplift.app.navigation.VerifyEmailRoute
+import com.uplift.app.platform.alarm.remote.RecipientAlarmForegroundSyncTrigger
+import com.uplift.app.platform.alarm.remote.RecipientForegroundSyncReason
 import com.uplift.app.platform.alarm.remote.SenderAlarmForegroundRefreshTrigger
 import io.mockk.coEvery
 import io.mockk.every
@@ -77,6 +79,7 @@ class VerifyEmailViewModelTest {
             AccountCleanupStage.entries.associateWith { {} },
         ),
         trigger: SenderAlarmForegroundRefreshTrigger = mockk(relaxed = true),
+        recipientTrigger: RecipientAlarmForegroundSyncTrigger = mockk(relaxed = true),
     ): VerifyEmailViewModel {
         val savedStateHandle = SavedStateHandle()
         every { savedStateHandle.toRoute<VerifyEmailRoute>() } returns VerifyEmailRoute("alice@example.com")
@@ -87,6 +90,7 @@ class VerifyEmailViewModelTest {
             deviceRepository = mockk(relaxed = true),
             accountTransitionBarrier = barrier,
             senderAlarmForegroundRefreshTrigger = trigger,
+            recipientAlarmForegroundSyncTrigger = recipientTrigger,
             appConfig = AppConfig(),
         )
     }
@@ -115,6 +119,9 @@ class VerifyEmailViewModelTest {
         val trigger = mockk<SenderAlarmForegroundRefreshTrigger> {
             every { triggerAsync() } answers { events += "trigger_async" }
         }
+        val recipientTrigger = mockk<RecipientAlarmForegroundSyncTrigger> {
+            every { triggerAsync(RecipientForegroundSyncReason.AUTH_READY) } answers { events += "recipient_auth_ready" }
+        }
 
         val vm = buildViewModel(
             authRepository = authRepo,
@@ -124,12 +131,13 @@ class VerifyEmailViewModelTest {
                 AccountCleanupStage.entries.associateWith { {} },
             ),
             trigger = trigger,
+            recipientTrigger = recipientTrigger,
         )
         vm.checkVerified()
         advanceUntilIdle()
 
         assertEquals(LoginDestination.Home, vm.verifiedDestination.value)
-        assertEquals(listOf("barrier_ready", "trigger_async"), events)
+        assertEquals(listOf("barrier_ready", "trigger_async", "recipient_auth_ready"), events)
     }
 
     @Test
@@ -137,14 +145,16 @@ class VerifyEmailViewModelTest {
         val authRepo = mockk<AuthRepository>()
         coEvery { authRepo.refreshSession() } returns AppResult.Success(null)
         val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
+        val recipientTrigger = mockk<RecipientAlarmForegroundSyncTrigger>(relaxed = true)
 
-        val vm = buildViewModel(authRepository = authRepo, trigger = trigger)
+        val vm = buildViewModel(authRepository = authRepo, trigger = trigger, recipientTrigger = recipientTrigger)
         vm.checkVerified()
         advanceUntilIdle()
 
         assertNotNull(vm.uiState.value.infoMessage)
         assertNull(vm.verifiedDestination.value)
         verify(exactly = 0) { trigger.triggerAsync() }
+        verify(exactly = 0) { recipientTrigger.triggerAsync(any()) }
     }
 
     @Test
@@ -163,11 +173,13 @@ class VerifyEmailViewModelTest {
         val authRepo = mockk<AuthRepository>()
         coEvery { authRepo.refreshSession() } returns AppResult.Success("u1")
         val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
+        val recipientTrigger = mockk<RecipientAlarmForegroundSyncTrigger>(relaxed = true)
 
         val vm = buildViewModel(
             authRepository = authRepo,
             barrier = barrier,
             trigger = trigger,
+            recipientTrigger = recipientTrigger,
         )
         vm.checkVerified()
         advanceUntilIdle()
@@ -175,6 +187,7 @@ class VerifyEmailViewModelTest {
         assertEquals("Unable to clear previous account data. Please try again.", vm.uiState.value.errorMessage)
         assertNull(vm.verifiedDestination.value)
         verify(exactly = 0) { trigger.triggerAsync() }
+        verify(exactly = 0) { recipientTrigger.triggerAsync(any()) }
     }
 
     @Test
@@ -183,13 +196,15 @@ class VerifyEmailViewModelTest {
         coEvery { authRepo.refreshSession() } returns AppResult.Failure(AppError.NetworkUnavailable)
         every { authRepo.currentUserIdOrNull() } returns null
         val trigger = mockk<SenderAlarmForegroundRefreshTrigger>(relaxed = true)
+        val recipientTrigger = mockk<RecipientAlarmForegroundSyncTrigger>(relaxed = true)
 
-        val vm = buildViewModel(authRepository = authRepo, trigger = trigger)
+        val vm = buildViewModel(authRepository = authRepo, trigger = trigger, recipientTrigger = recipientTrigger)
         vm.checkVerified()
         advanceUntilIdle()
 
         assertNotNull(vm.uiState.value.infoMessage)
         assertNull(vm.verifiedDestination.value)
         verify(exactly = 0) { trigger.triggerAsync() }
+        verify(exactly = 0) { recipientTrigger.triggerAsync(any()) }
     }
 }

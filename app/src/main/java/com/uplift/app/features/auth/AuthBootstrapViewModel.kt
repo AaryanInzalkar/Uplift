@@ -9,6 +9,8 @@ import com.uplift.app.domain.model.AppResult
 import com.uplift.app.domain.repository.AuthRepository
 import com.uplift.app.domain.repository.DeviceRepository
 import com.uplift.app.domain.repository.ProfileRepository
+import com.uplift.app.platform.alarm.remote.RecipientAlarmForegroundSyncTrigger
+import com.uplift.app.platform.alarm.remote.RecipientForegroundSyncReason
 import com.uplift.app.platform.alarm.remote.SenderAlarmForegroundRefreshTrigger
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,6 +36,7 @@ class AuthBootstrapViewModel @Inject constructor(
     private val deviceRepository: DeviceRepository,
     private val accountTransitionBarrier: AccountTransitionBarrier,
     private val senderAlarmForegroundRefreshTrigger: SenderAlarmForegroundRefreshTrigger,
+    private val recipientAlarmForegroundSyncTrigger: RecipientAlarmForegroundSyncTrigger,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow<BootstrapState>(BootstrapState.Loading)
@@ -82,6 +85,7 @@ class AuthBootstrapViewModel @Inject constructor(
             // 5. Register mock/FCM device best-effort and trigger sender refresh without blocking app entry.
             launch { deviceRepository.registerCurrentDevice() }
             senderAlarmForegroundRefreshTrigger.triggerAsync()
+            recipientAlarmForegroundSyncTrigger.triggerAsync(RecipientForegroundSyncReason.AUTH_READY)
 
             // 6. Load profile to determine onboarding completion route.
             when (val profileResult = profileRepository.fetchProfile(userId)) {

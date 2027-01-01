@@ -21,6 +21,8 @@ import com.uplift.app.domain.repository.DeviceRegistrationReason
 import com.uplift.app.domain.repository.DeviceRepository
 import com.uplift.app.domain.repository.DeviceSessionStatus
 import com.uplift.app.platform.alarm.AlarmPermissionChecker
+import com.uplift.app.platform.alarm.remote.RecipientAlarmForegroundSyncTrigger
+import com.uplift.app.platform.alarm.remote.RecipientForegroundSyncReason
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
@@ -66,7 +68,17 @@ class DeviceRepositoryImpl @Inject constructor(
     private val deviceEnvironmentProvider: DeviceEnvironmentProvider,
     private val clock: Clock,
     @Named("applicationScope") private val applicationScope: CoroutineScope,
+    private val recipientAlarmForegroundSyncTrigger: RecipientAlarmForegroundSyncTrigger,
 ) : DeviceRepository {
+
+    private data class PersistIdentityOutcome(
+        val result: AppResult<StoredDeviceIdentity>,
+        val identityChanged: Boolean = false,
+        val userId: String = "",
+        val expectedEpoch: Long = 0L,
+        val expectedGeneration: Long = 0L,
+        val persistedDeviceId: String = "",
+    )
 
     private data class SessionBindingAttemptKey(
         val ownerUserId: String,
@@ -178,9 +190,9 @@ class DeviceRepositoryImpl @Inject constructor(
             val expectedEpoch = sessionEpoch.get()
             val expectedGeneration = accountTransitionBarrier.currentTransitionGeneration()
 
-            registrationMutex.withLock {
+            val outcome = registrationMutex.withLock {
                 if (!isPreNetworkFenceValid(userId, expectedEpoch, expectedGeneration)) {
-                    return@withLock AppResult.Failure(AppError.Unauthorized)
+                    return@withLock PersistIdentityOutcome(AppResult.Failure(AppError.Unauthorized))
                 }
 
                 val revokedState = deviceIdentityStore.getRevokedStateForUser(userId)
@@ -194,7 +206,7 @@ class DeviceRepositoryImpl @Inject constructor(
                             revokedDeviceId = revokedState.revokedDeviceId,
                         ),
                     )
-                    return@withLock AppResult.Failure(AppError.DeviceRevokedOrInvalid)
+                    return@withLock PersistIdentityOutcome(AppResult.Failure(AppError.DeviceRevokedOrInvalid))
                 }
 
                 val attemptKey = SessionBindingAttemptKey(
@@ -213,24 +225,28 @@ class DeviceRepositoryImpl @Inject constructor(
                     ),
                 )
                 if (!statusUpdated) {
-                    return@withLock AppResult.Failure(AppError.Unauthorized)
+                    return@withLock PersistIdentityOutcome(AppResult.Failure(AppError.Unauthorized))
                 }
                 if (lastSessionBindingAttemptKey == attemptKey) {
-                    return@withLock AppResult.Failure(AppError.DeviceSessionBindingRequired)
+                    return@withLock PersistIdentityOutcome(AppResult.Failure(AppError.DeviceSessionBindingRequired))
                 }
 
                 // Do NOT latch lastSessionBindingAttemptKey on transient token-fetch failures.
                 val token = fetchTokenOrError(overrideFcmToken = null)
-                    ?: return@withLock AppResult.Failure(AppError.Unknown("Unable to retrieve push registration token."))
+                    ?: return@withLock PersistIdentityOutcome(
+                        AppResult.Failure(AppError.Unknown("Unable to retrieve push registration token.")),
+                    )
                 if (token.isEmpty()) {
-                    return@withLock AppResult.Failure(AppError.Validation("Invalid push registration token."))
+                    return@withLock PersistIdentityOutcome(
+                        AppResult.Failure(AppError.Validation("Invalid push registration token.")),
+                    )
                 }
 
                 val env = deviceEnvironmentProvider.current()
                 val notificationsEnabled = alarmPermissionChecker.areNotificationsEnabled()
                 val exactAlarmAvailable = alarmPermissionChecker.canScheduleExactAlarms()
 
-                val bindResult = registerWithTokenLocked(
+                val bindOutcome = registerWithTokenLocked(
                     userId = userId,
                     expectedEpoch = expectedEpoch,
                     expectedGeneration = expectedGeneration,
@@ -243,15 +259,17 @@ class DeviceRepositoryImpl @Inject constructor(
                 )
 
                 // Latch only on success or non-transient failure; transient errors remain retryable.
-                val shouldLatch = when (bindResult) {
+                val shouldLatch = when (bindOutcome.result) {
                     is AppResult.Success -> true
-                    is AppResult.Failure -> !isTransientBindingError(bindResult.error)
+                    is AppResult.Failure -> !isTransientBindingError(bindOutcome.result.error)
                 }
                 if (shouldLatch) {
                     lastSessionBindingAttemptKey = attemptKey
                 }
-                bindResult
+                bindOutcome
             }
+            maybeTriggerDeviceReadyOutsideLocks(outcome)
+            outcome.result
         }.await()
 
     override suspend fun requestDeviceReEnrollmentAuth(
@@ -358,18 +376,22 @@ class DeviceRepositoryImpl @Inject constructor(
             val expectedEpoch = sessionEpoch.get()
             val expectedGeneration = accountTransitionBarrier.currentTransitionGeneration()
 
-            registrationMutex.withLock {
+            val outcome = registrationMutex.withLock {
                 if (!isPreNetworkFenceValid(userId, expectedEpoch, expectedGeneration)) {
-                    return@withLock AppResult.Failure(AppError.Unauthorized)
+                    return@withLock PersistIdentityOutcome(AppResult.Failure(AppError.Unauthorized))
                 }
 
                 val env = deviceEnvironmentProvider.current()
                 val notificationsEnabled = alarmPermissionChecker.areNotificationsEnabled()
                 val exactAlarmAvailable = alarmPermissionChecker.canScheduleExactAlarms()
                 val token = fetchTokenOrError(overrideFcmToken)
-                    ?: return@withLock AppResult.Failure(AppError.Unknown("Unable to retrieve push registration token."))
+                    ?: return@withLock PersistIdentityOutcome(
+                        AppResult.Failure(AppError.Unknown("Unable to retrieve push registration token.")),
+                    )
                 if (token.isEmpty()) {
-                    return@withLock AppResult.Failure(AppError.Validation("Invalid push registration token."))
+                    return@withLock PersistIdentityOutcome(
+                        AppResult.Failure(AppError.Validation("Invalid push registration token.")),
+                    )
                 }
 
                 val apiResult = deviceRegistrationApi.reEnrollDevice(
@@ -388,7 +410,7 @@ class DeviceRepositoryImpl @Inject constructor(
                 )
                 val dto = when (apiResult) {
                     is AppResult.Success -> apiResult.data
-                    is AppResult.Failure -> return@withLock apiResult
+                    is AppResult.Failure -> return@withLock PersistIdentityOutcome(apiResult)
                 }
 
                 val identity = StoredDeviceIdentity(
@@ -410,6 +432,8 @@ class DeviceRepositoryImpl @Inject constructor(
                     resetBindingAttempt = true,
                 )
             }
+            maybeTriggerDeviceReadyOutsideLocks(outcome)
+            outcome.result
         }.await()
 
     override suspend fun handleDeviceRevokedOrInvalid(
@@ -522,9 +546,9 @@ class DeviceRepositoryImpl @Inject constructor(
         val expectedEpoch = sessionEpoch.get()
         val expectedGeneration = accountTransitionBarrier.currentTransitionGeneration()
 
-        return registrationMutex.withLock {
+        val outcome = registrationMutex.withLock {
             if (!isPreNetworkFenceValid(userId, expectedEpoch, expectedGeneration)) {
-                return@withLock AppResult.Failure(AppError.Unauthorized)
+                return@withLock PersistIdentityOutcome(AppResult.Failure(AppError.Unauthorized))
             }
 
             // P2-4: NO DeviceRegistrationReason (including POST_AUTH) may bypass revoked-device state.
@@ -540,7 +564,7 @@ class DeviceRepositoryImpl @Inject constructor(
                         revokedDeviceId = revokedState.revokedDeviceId,
                     ),
                 )
-                return@withLock AppResult.Failure(AppError.DeviceRevokedOrInvalid)
+                return@withLock PersistIdentityOutcome(AppResult.Failure(AppError.DeviceRevokedOrInvalid))
             }
 
             val env = deviceEnvironmentProvider.current()
@@ -553,9 +577,13 @@ class DeviceRepositoryImpl @Inject constructor(
                 reason != DeviceRegistrationReason.SESSION_BINDING
             ) {
                 val token = fetchTokenOrError(overrideFcmToken)
-                    ?: return@withLock AppResult.Failure(AppError.Unknown("Unable to retrieve push registration token."))
+                    ?: return@withLock PersistIdentityOutcome(
+                        AppResult.Failure(AppError.Unknown("Unable to retrieve push registration token.")),
+                    )
                 if (token.isEmpty()) {
-                    return@withLock AppResult.Failure(AppError.Validation("Invalid push registration token."))
+                    return@withLock PersistIdentityOutcome(
+                        AppResult.Failure(AppError.Validation("Invalid push registration token.")),
+                    )
                 }
                 return@withLock rotateExistingDeviceTokenLocked(
                     userId = userId,
@@ -597,17 +625,23 @@ class DeviceRepositoryImpl @Inject constructor(
                         isPrimaryAlarmDevice = existing.isPrimaryAlarmDevice,
                     ),
                 )
-                return@withLock if (updated) {
-                    AppResult.Success(existing)
-                } else {
-                    AppResult.Failure(AppError.Unauthorized)
-                }
+                return@withLock PersistIdentityOutcome(
+                    if (updated) {
+                        AppResult.Success(existing)
+                    } else {
+                        AppResult.Failure(AppError.Unauthorized)
+                    },
+                )
             }
 
             val token = fetchTokenOrError(overrideFcmToken)
-                ?: return@withLock AppResult.Failure(AppError.Unknown("Unable to retrieve push registration token."))
+                ?: return@withLock PersistIdentityOutcome(
+                    AppResult.Failure(AppError.Unknown("Unable to retrieve push registration token.")),
+                )
             if (token.isEmpty()) {
-                return@withLock AppResult.Failure(AppError.Validation("Invalid push registration token."))
+                return@withLock PersistIdentityOutcome(
+                    AppResult.Failure(AppError.Validation("Invalid push registration token.")),
+                )
             }
 
             registerWithTokenLocked(
@@ -622,6 +656,8 @@ class DeviceRepositoryImpl @Inject constructor(
                 resetBindingAttemptOnSuccess = reason == DeviceRegistrationReason.POST_AUTH,
             )
         }
+        maybeTriggerDeviceReadyOutsideLocks(outcome)
+        return outcome.result
     }
 
     private suspend fun rotateOrRegisterInternal(
@@ -646,14 +682,14 @@ class DeviceRepositoryImpl @Inject constructor(
         val expectedEpoch = sessionEpoch.get()
         val expectedGeneration = accountTransitionBarrier.currentTransitionGeneration()
 
-        return registrationMutex.withLock {
+        val outcome = registrationMutex.withLock {
             if (!isPreNetworkFenceValid(userId, expectedEpoch, expectedGeneration)) {
-                return@withLock AppResult.Failure(AppError.Unauthorized)
+                return@withLock PersistIdentityOutcome(AppResult.Failure(AppError.Unauthorized))
             }
             if (expectedOwnerUserId != null &&
                 authRepository.currentUserIdOrNull()?.trim()?.equals(expectedOwnerUserId, ignoreCase = true) != true
             ) {
-                return@withLock AppResult.Failure(AppError.Unauthorized)
+                return@withLock PersistIdentityOutcome(AppResult.Failure(AppError.Unauthorized))
             }
 
             val revokedState = deviceIdentityStore.getRevokedStateForUser(userId)
@@ -667,7 +703,7 @@ class DeviceRepositoryImpl @Inject constructor(
                         revokedDeviceId = revokedState.revokedDeviceId,
                     ),
                 )
-                return@withLock AppResult.Failure(AppError.DeviceRevokedOrInvalid)
+                return@withLock PersistIdentityOutcome(AppResult.Failure(AppError.DeviceRevokedOrInvalid))
             }
 
             val env = deviceEnvironmentProvider.current()
@@ -676,9 +712,13 @@ class DeviceRepositoryImpl @Inject constructor(
             val existing = deviceIdentityStore.getForUser(userId)
 
             val token = fetchTokenOrError(overrideFcmToken)
-                ?: return@withLock AppResult.Failure(AppError.Unknown("Unable to retrieve push registration token."))
+                ?: return@withLock PersistIdentityOutcome(
+                    AppResult.Failure(AppError.Unknown("Unable to retrieve push registration token.")),
+                )
             if (token.isEmpty()) {
-                return@withLock AppResult.Failure(AppError.Validation("Invalid push registration token."))
+                return@withLock PersistIdentityOutcome(
+                    AppResult.Failure(AppError.Validation("Invalid push registration token.")),
+                )
             }
 
             if (existing != null) {
@@ -706,6 +746,8 @@ class DeviceRepositoryImpl @Inject constructor(
                 )
             }
         }
+        maybeTriggerDeviceReadyOutsideLocks(outcome)
+        return outcome.result
     }
 
     private suspend fun rotateExistingDeviceTokenLocked(
@@ -717,7 +759,7 @@ class DeviceRepositoryImpl @Inject constructor(
         env: DeviceEnvironment,
         notificationsEnabled: Boolean,
         exactAlarmAvailable: Boolean,
-    ): AppResult<StoredDeviceIdentity> {
+    ): PersistIdentityOutcome {
         val apiResult = deviceRegistrationApi.rotateDeviceToken(
             RotateDeviceTokenRequestDto(
                 action = "rotate_token",
@@ -741,7 +783,7 @@ class DeviceRepositoryImpl @Inject constructor(
                         expectedEpoch = expectedEpoch,
                         expectedGeneration = expectedGeneration,
                     )
-                    return apiResult
+                    return PersistIdentityOutcome(apiResult)
                 }
                 AppError.DeviceSessionBindingRequired -> {
                     // P1-1: NEVER fall back to action = "register" with a rotated token when an
@@ -756,9 +798,9 @@ class DeviceRepositoryImpl @Inject constructor(
                             deviceId = existing.deviceId,
                         ),
                     )
-                    return AppResult.Failure(AppError.DeviceSessionBindingRequired)
+                    return PersistIdentityOutcome(AppResult.Failure(AppError.DeviceSessionBindingRequired))
                 }
-                else -> return apiResult
+                else -> return PersistIdentityOutcome(apiResult)
             }
         }
 
@@ -792,7 +834,7 @@ class DeviceRepositoryImpl @Inject constructor(
         exactAlarmAvailable: Boolean,
         fallbackDeviceIdForRevoked: String?,
         resetBindingAttemptOnSuccess: Boolean,
-    ): AppResult<StoredDeviceIdentity> {
+    ): PersistIdentityOutcome {
         val apiResult = deviceRegistrationApi.registerDevice(
             RegisterDeviceRequestDto(
                 action = "register",
@@ -818,7 +860,7 @@ class DeviceRepositoryImpl @Inject constructor(
                         expectedGeneration = expectedGeneration,
                     )
                 }
-                return apiResult
+                return PersistIdentityOutcome(apiResult)
             }
         }
 
@@ -848,10 +890,11 @@ class DeviceRepositoryImpl @Inject constructor(
         expectedGeneration: Long,
         identity: StoredDeviceIdentity,
         resetBindingAttempt: Boolean,
-    ): AppResult<StoredDeviceIdentity> {
+    ): PersistIdentityOutcome {
         // Atomic post-network fence + persistence: serialized with AccountTransitionBarrier
         // cleanup stages (lock order: registrationMutex -> cleanupPersistenceLock).
         // Never writes stale account data after cleanup completes and never clears a newer account.
+        var identityChanged = false
         val persisted = accountTransitionBarrier.withCleanAccountFence(
             expectedUserId = userId,
             expectedGeneration = expectedGeneration,
@@ -861,7 +904,10 @@ class DeviceRepositoryImpl @Inject constructor(
             ) {
                 return@withCleanAccountFence null
             }
+            val previousDeviceId = deviceIdentityStore.getForUser(userId)?.deviceId
             if (deviceIdentityStore.saveIdentity(identity)) {
+                identityChanged = previousDeviceId == null ||
+                    !previousDeviceId.equals(identity.deviceId, ignoreCase = true)
                 coldStartCompletedForUser = userId
                 if (resetBindingAttempt) {
                     lastSessionBindingAttemptKey = null
@@ -878,12 +924,41 @@ class DeviceRepositoryImpl @Inject constructor(
         }
 
         return when (persisted) {
-            null -> AppResult.Failure(AppError.Unauthorized)
-            false -> AppResult.Failure(
-                AppError.Unknown("Unable to save device registration state."),
+            null -> PersistIdentityOutcome(AppResult.Failure(AppError.Unauthorized))
+            false -> PersistIdentityOutcome(
+                AppResult.Failure(AppError.Unknown("Unable to save device registration state.")),
             )
-            true -> AppResult.Success(identity)
+            true -> PersistIdentityOutcome(
+                result = AppResult.Success(identity),
+                identityChanged = identityChanged,
+                userId = userId,
+                expectedEpoch = expectedEpoch,
+                expectedGeneration = expectedGeneration,
+                persistedDeviceId = identity.deviceId,
+            )
         }
+    }
+
+    /**
+     * Invoked strictly AFTER [registrationMutex] and `cleanupPersistenceLock` have been released.
+     * Revalidates account, epoch, transition generation, revocation, and persisted device identity
+     * before dispatching [RecipientForegroundSyncReason.DEVICE_READY].
+     */
+    private fun maybeTriggerDeviceReadyOutsideLocks(outcome: PersistIdentityOutcome) {
+        if (!outcome.identityChanged || outcome.result !is AppResult.Success) return
+        val owner = outcome.userId.trim()
+        val expectedDeviceId = outcome.persistedDeviceId.trim()
+        if (owner.isEmpty() || expectedDeviceId.isEmpty()) return
+        if (accountTransitionBarrier.isCleanupPending()) return
+        if (sessionEpoch.get() != outcome.expectedEpoch) return
+        if (accountTransitionBarrier.currentTransitionGeneration() != outcome.expectedGeneration) return
+        if (authRepository.currentUserIdOrNull()?.trim()?.equals(owner, ignoreCase = true) != true) return
+        if (accountTransitionBarrier.lastActiveUserId()?.trim()?.equals(owner, ignoreCase = true) != true) return
+        if (deviceIdentityStore.getRevokedStateForUser(owner) != null) return
+        val currentDeviceId = deviceIdentityStore.getForUser(owner)?.deviceId?.trim() ?: return
+        if (!currentDeviceId.equals(expectedDeviceId, ignoreCase = true)) return
+
+        recipientAlarmForegroundSyncTrigger.triggerAsync(RecipientForegroundSyncReason.DEVICE_READY)
     }
 
     private suspend fun markRevokedUnderFence(

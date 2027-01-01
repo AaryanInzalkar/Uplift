@@ -292,6 +292,7 @@ class Stage6FcmTokenRotationPortTest {
             },
             clock = fixedClock,
             applicationScope = backgroundScope,
+            recipientAlarmForegroundSyncTrigger = mockk(relaxed = true),
         )
 
         // Simulate A -> B switch right between worker pre-check and repository execution.
