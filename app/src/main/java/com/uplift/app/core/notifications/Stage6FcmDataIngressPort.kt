@@ -11,31 +11,25 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Production Stage 6 Subphase 3.D.2 [FcmDataIngressPort] implementation handling
- * `ALARM_STATUS_UPDATED` sender refresh hints ONLY.
+ * Production Stage 6 [FcmDataIngressPort] implementation routing:
+ * - `ALARM_STATUS_UPDATED` sender refresh hints to [SenderAlarmRefreshCoordinator] /
+ *   [SenderAlarmRefreshScheduler] (where `payload.recipientUserId` identifies the sender
+ *   device owner per `supabase/functions/_shared/fcm.ts`).
+ * - Recipient-side commands (`ALARM_SCHEDULE_REQUESTED`, `ALARM_CANCEL_REQUESTED`,
+ *   `ALARM_MIGRATION_RELEASE`) to [RecipientFcmCommandIngress] (fail-closed,
+ *   enqueue-before-dedup, atomic conflict-safe deduplication into `RemoteAlarmSyncScheduler`).
  *
- * Contract & security invariants:
- * - On `ALARM_STATUS_UPDATED`, `payload.recipientUserId` identifies the target FCM
- *   device owner (the sender user UUID per `supabase/functions/_shared/fcm.ts`), NOT
- *   the alarm's recipient.
+ * Security & callback invariants:
  * - Strictly local-only: performs NO direct HTTP, Supabase, AlarmManager, or snapshot
  *   fetching calls inside the bounded 2-second Firebase callback.
- * - Enforces strict sequence: validate active account & barrier ->
- *   `senderAlarmRefreshCoordinator.requestRefresh(owner)` ->
- *   `senderAlarmRefreshScheduler.enqueuePendingRefresh(owner)`.
- * - Never enqueues work unless `requestRefresh(owner)` durably succeeds. If enqueue
- *   fails after the Room generation commits, the pending generation remains preserved
- *   for subsequent recovery (e.g., Gate 3 foreground resume); background delivery is
- *   NOT guaranteed when enqueue fails.
  * - Propagates [CancellationException] unswallowed; captures ordinary [Exception]s so
  *   the Firebase callback service never crashes.
- * - Recipient-side message types (`ALARM_SCHEDULE_REQUESTED`, `ALARM_CANCEL_REQUESTED`,
- *   `ALARM_MIGRATION_RELEASE`) remain explicit no-ops until Subphase 3.D.3.
  */
 @Singleton
 class Stage6FcmDataIngressPort @Inject constructor(
     private val senderAlarmRefreshCoordinator: SenderAlarmRefreshCoordinator,
     private val senderAlarmRefreshScheduler: SenderAlarmRefreshScheduler,
+    private val recipientFcmCommandIngress: RecipientFcmCommandIngress,
     private val accountTransitionBarrier: AccountTransitionBarrier,
     private val authRepository: AuthRepository,
 ) : FcmDataIngressPort {
@@ -46,7 +40,9 @@ class Stage6FcmDataIngressPort @Inject constructor(
             is FcmAlarmPayload.ScheduleRequested,
             is FcmAlarmPayload.CancelRequested,
             is FcmAlarmPayload.MigrationRelease,
-            -> Unit
+            -> {
+                recipientFcmCommandIngress.handleCommand(payload)
+            }
         }
     }
 

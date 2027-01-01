@@ -12,8 +12,14 @@ interface FcmDeliveryDedupDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIgnore(entity: FcmDeliveryDedupEntity): Long
 
+    @Query("SELECT * FROM fcm_delivery_dedup WHERE dedup_key = :dedupKey LIMIT 1")
+    suspend fun getByDedupKey(dedupKey: String): FcmDeliveryDedupEntity?
+
     @Query("SELECT EXISTS(SELECT 1 FROM fcm_delivery_dedup WHERE dedup_key = :dedupKey)")
     suspend fun exists(dedupKey: String): Boolean
+
+    @Query("DELETE FROM fcm_delivery_dedup WHERE dedup_key = :dedupKey AND expires_at_epoch_ms <= :nowEpochMs")
+    suspend fun deleteExpiredByDedupKey(dedupKey: String, nowEpochMs: Long): Int
 
     @Query("DELETE FROM fcm_delivery_dedup WHERE expires_at_epoch_ms <= :nowEpochMs")
     suspend fun pruneExpired(nowEpochMs: Long): Int

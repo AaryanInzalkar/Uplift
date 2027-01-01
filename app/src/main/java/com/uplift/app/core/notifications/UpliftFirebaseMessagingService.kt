@@ -66,8 +66,8 @@ internal class FcmServiceCallbackHandler(
 /**
  * Firebase Cloud Messaging transport entry point.
  *
- * In Subphase 3.D.1, validated commands and token rotations are forwarded via bounded local
- * handoff to safe no-op ports (`NoOpFcmDataIngressPort`, `NoOpFcmTokenRotationPort`).
+ * Validated alarm data messages and token rotations are forwarded via bounded local
+ * handoff to the bound [FcmDataIngressPort] and [FcmTokenRotationPort] implementations.
  */
 @AndroidEntryPoint
 class UpliftFirebaseMessagingService : FirebaseMessagingService() {

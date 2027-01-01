@@ -203,6 +203,7 @@ class Stage6FcmDataIngressPortTest {
         val port = Stage6FcmDataIngressPort(
             senderAlarmRefreshCoordinator = coordinator,
             senderAlarmRefreshScheduler = scheduler,
+            recipientFcmCommandIngress = mockk(relaxed = true),
             accountTransitionBarrier = barrier,
             authRepository = auth,
         )
@@ -251,6 +252,7 @@ class Stage6FcmDataIngressPortTest {
             val port = Stage6FcmDataIngressPort(
                 senderAlarmRefreshCoordinator = coordinator,
                 senderAlarmRefreshScheduler = scheduler,
+                recipientFcmCommandIngress = mockk(relaxed = true),
                 accountTransitionBarrier = realBarrier(
                     lastActiveUserId = case.lastActiveUser,
                     cleanupInProgress = case.cleanupPending,
@@ -277,6 +279,7 @@ class Stage6FcmDataIngressPortTest {
         val portFail = Stage6FcmDataIngressPort(
             coordinatorFail,
             schedulerFail,
+            mockk(relaxed = true),
             realBarrier(ownerA),
             authReturning(ownerA),
         )
@@ -291,6 +294,7 @@ class Stage6FcmDataIngressPortTest {
         val portThrow = Stage6FcmDataIngressPort(
             coordinatorThrow,
             schedulerThrow,
+            mockk(relaxed = true),
             realBarrier(ownerA),
             authReturning(ownerA),
         )
@@ -326,7 +330,7 @@ class Stage6FcmDataIngressPortTest {
         val failingScheduler = mockk<SenderAlarmRefreshScheduler>()
         coEvery { failingScheduler.enqueuePendingRefresh(ownerA) } throws IOException("WorkManager unavailable")
 
-        val port = Stage6FcmDataIngressPort(coordinator, failingScheduler, barrier, auth)
+        val port = Stage6FcmDataIngressPort(coordinator, failingScheduler, mockk(relaxed = true), barrier, auth)
         port.onValidAlarmPayload(statusUpdated(ownerA))
 
         val persisted = dao.getRefreshState(ownerA)
@@ -345,7 +349,7 @@ class Stage6FcmDataIngressPortTest {
         val coordinatorCancel = mockk<SenderAlarmRefreshCoordinator>(relaxed = true)
         val scheduler1 = mockk<SenderAlarmRefreshScheduler>(relaxed = true)
         coEvery { coordinatorCancel.requestRefresh(ownerA) } throws CancellationException("timeout")
-        val port1 = Stage6FcmDataIngressPort(coordinatorCancel, scheduler1, realBarrier(ownerA), authReturning(ownerA))
+        val port1 = Stage6FcmDataIngressPort(coordinatorCancel, scheduler1, mockk(relaxed = true), realBarrier(ownerA), authReturning(ownerA))
         val threw1 = try {
             port1.onValidAlarmPayload(statusUpdated(ownerA))
             false
@@ -359,7 +363,7 @@ class Stage6FcmDataIngressPortTest {
         val schedulerCancel = mockk<SenderAlarmRefreshScheduler>()
         coEvery { coordinatorOk.requestRefresh(ownerA) } returns AppResult.Success(sampleLedger(ownerA))
         coEvery { schedulerCancel.enqueuePendingRefresh(ownerA) } throws CancellationException("cancelled")
-        val port2 = Stage6FcmDataIngressPort(coordinatorOk, schedulerCancel, realBarrier(ownerA), authReturning(ownerA))
+        val port2 = Stage6FcmDataIngressPort(coordinatorOk, schedulerCancel, mockk(relaxed = true), realBarrier(ownerA), authReturning(ownerA))
         val threw2 = try {
             port2.onValidAlarmPayload(statusUpdated(ownerA))
             false
@@ -369,47 +373,70 @@ class Stage6FcmDataIngressPortTest {
         assertTrue(threw2)
     }
 
-    // --- 10: All other FCM event types remain strict no-ops ---
+    // --- 10: Recipient commands route through FcmServiceCallbackHandler -> RecipientFcmCommandIngress ---
 
     @Test
-    fun nonStatusUpdatedEvents_remainNoOp() = runTest {
+    fun recipientCommands_routeThroughServiceCallbackHandlerToRecipientIngressWithoutTouchingSender() = runTest {
         val coordinator = mockk<SenderAlarmRefreshCoordinator>(relaxed = true)
         val scheduler = mockk<SenderAlarmRefreshScheduler>(relaxed = true)
-        val port = Stage6FcmDataIngressPort(coordinator, scheduler, realBarrier(ownerA), authReturning(ownerA))
+        val recipientIngress = mockk<RecipientFcmCommandIngress>()
+        coEvery { recipientIngress.handleCommand(any()) } returns RecipientFcmIngressOutcome.Enqueued
 
-        val otherPayloads = listOf(
-            FcmAlarmPayload.ScheduleRequested(
-                alarmId = alarmId,
-                deliveryId = deliveryId,
-                dedupKey = "sched:$alarmId:v1",
-                stateVersion = 1L,
-                recipientUserId = ownerA,
-                sentAtIso = sentAt,
-                scheduledAtIso = "2026-12-29T07:00:00Z",
-                requestExpiresAtIso = "2026-12-29T06:55:00Z",
+        val port = Stage6FcmDataIngressPort(
+            senderAlarmRefreshCoordinator = coordinator,
+            senderAlarmRefreshScheduler = scheduler,
+            recipientFcmCommandIngress = recipientIngress,
+            accountTransitionBarrier = realBarrier(ownerA),
+            authRepository = authReturning(ownerA),
+        )
+        val handler = FcmServiceCallbackHandler(
+            dataIngressPort = port,
+            tokenRotationPort = NoOpFcmTokenRotationPort(),
+            callbackExecutor = BoundedLocalFcmCallbackExecutor(),
+        )
+
+        val wireMessages = listOf(
+            mapOf(
+                "type" to "ALARM_SCHEDULE_REQUESTED",
+                "alarm_id" to alarmId,
+                "delivery_id" to deliveryId,
+                "dedup_key" to "sched:$alarmId:v1",
+                "state_version" to "1",
+                "recipient_user_id" to ownerA,
+                "sent_at" to sentAt,
+                "scheduled_at" to "2026-12-29T07:00:00Z",
+                "request_expires_at" to "2026-12-29T06:55:00Z",
             ),
-            FcmAlarmPayload.CancelRequested(
-                alarmId = alarmId,
-                deliveryId = deliveryId,
-                dedupKey = "cancel:$alarmId:v2",
-                stateVersion = 2L,
-                recipientUserId = ownerA,
-                sentAtIso = sentAt,
+            mapOf(
+                "type" to "ALARM_CANCEL_REQUESTED",
+                "alarm_id" to alarmId,
+                "delivery_id" to deliveryId,
+                "dedup_key" to "cancel:$alarmId:v2",
+                "state_version" to "2",
+                "recipient_user_id" to ownerA,
+                "sent_at" to sentAt,
             ),
-            FcmAlarmPayload.MigrationRelease(
-                alarmId = alarmId,
-                deliveryId = deliveryId,
-                dedupKey = "mig:$alarmId:v3",
-                stateVersion = 3L,
-                recipientUserId = ownerA,
-                sentAtIso = sentAt,
+            mapOf(
+                "type" to "ALARM_MIGRATION_RELEASE",
+                "alarm_id" to alarmId,
+                "delivery_id" to deliveryId,
+                "dedup_key" to "mig:$alarmId:v3",
+                "state_version" to "3",
+                "recipient_user_id" to ownerA,
+                "sent_at" to sentAt,
             ),
         )
 
-        for (payload in otherPayloads) {
-            port.onValidAlarmPayload(payload)
+        for (wire in wireMessages) {
+            assertEquals(
+                FcmMessageHandlingOutcome.Dispatched(FcmCallbackHandoffResult.Completed),
+                handler.handleIncomingData(wire),
+            )
         }
 
+        coVerify(exactly = 1) { recipientIngress.handleCommand(match { it is FcmAlarmPayload.ScheduleRequested }) }
+        coVerify(exactly = 1) { recipientIngress.handleCommand(match { it is FcmAlarmPayload.CancelRequested }) }
+        coVerify(exactly = 1) { recipientIngress.handleCommand(match { it is FcmAlarmPayload.MigrationRelease }) }
         coVerify(exactly = 0) { coordinator.requestRefresh(any()) }
         coVerify(exactly = 0) { coordinator.refreshIfPending(any(), any()) }
         coVerify(exactly = 0) { scheduler.enqueuePendingRefresh(any()) }
@@ -436,7 +463,7 @@ class Stage6FcmDataIngressPortTest {
             callOrder += "enqueuePendingRefresh"
         }
 
-        val port = Stage6FcmDataIngressPort(coordinator, scheduler, barrier, authReturning(ownerA))
+        val port = Stage6FcmDataIngressPort(coordinator, scheduler, mockk(relaxed = true), barrier, authReturning(ownerA))
         port.onValidAlarmPayload(statusUpdated(ownerA))
         assertEquals(listOf("requestRefresh", "enqueuePendingRefresh"), callOrder)
 

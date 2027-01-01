@@ -617,6 +617,7 @@ class SenderAlarmForegroundRefreshTriggerTest {
             val fcmPort = Stage6FcmDataIngressPort(
                 senderAlarmRefreshCoordinator = coordinator,
                 senderAlarmRefreshScheduler = h.scheduler,
+                recipientFcmCommandIngress = mockk(relaxed = true),
                 accountTransitionBarrier = h.barrier,
                 authRepository = h.authRepository,
             )
@@ -1123,6 +1124,7 @@ class SenderAlarmForegroundRefreshTriggerTest {
             val fcmPort = Stage6FcmDataIngressPort(
                 senderAlarmRefreshCoordinator = coordinator,
                 senderAlarmRefreshScheduler = h.scheduler,
+                recipientFcmCommandIngress = mockk(relaxed = true),
                 accountTransitionBarrier = h.barrier,
                 authRepository = h.authRepository,
             )
