@@ -249,7 +249,7 @@ class RemoteAlarmTriggerAndWalTest {
                     syncStatus = syncStatus,
                     createdAtEpochMs = baseNow.toEpochMilli() - 60_000L,
                     updatedAtEpochMs = baseNow.toEpochMilli() - 60_000L,
-                    remoteStateVersion = 2,
+                    remoteStateVersion = 2L,
                     serverStatus = serverStatus,
                     scheduledDeviceId = deviceId,
                     serverScheduledAtEpochMs = baseNow.toEpochMilli(),

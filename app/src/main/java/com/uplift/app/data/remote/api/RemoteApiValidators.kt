@@ -16,6 +16,13 @@ object RemoteApiValidators {
     const val MAX_TIMEZONE_LENGTH = 64
     const val MAX_IDEMPOTENCY_KEY_LENGTH = 128
 
+    /**
+     * Upper bound matching JavaScript `Number.MAX_SAFE_INTEGER` (2^53 - 1) so Android
+     * never accepts or clamps remote `state_version` values the Deno backend cannot
+     * represent safely as JSON integers.
+     */
+    const val MAX_SAFE_STATE_VERSION: Long = 9_007_199_254_740_991L
+
     private val UUID_REGEX =
         Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
@@ -29,6 +36,9 @@ object RemoteApiValidators {
         if (value == null) return false
         return UUID_REGEX.matches(value.trim())
     }
+
+    fun isValidStateVersion(value: Long): Boolean =
+        value in 1L..MAX_SAFE_STATE_VERSION
 
     fun isValidIsoTimestamp(value: String?): Boolean {
         if (value == null) return false

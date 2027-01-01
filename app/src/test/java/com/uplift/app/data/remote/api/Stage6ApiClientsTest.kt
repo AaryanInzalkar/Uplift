@@ -360,6 +360,17 @@ class Stage6ApiClientsTest {
         assertTrue(confirmRes is AppResult.Success && confirmRes.data.mustCancelLocal)
         assertEquals("exact", transport.lastCall().bodyAsJsonObject()["precision"]?.jsonPrimitive?.content)
 
+        // state_version upper bound matches JS Number.MAX_SAFE_INTEGER
+        var confirmVersionBody = """{"outcome":"scheduled","status":"scheduled","state_version":${RemoteApiValidators.MAX_SAFE_STATE_VERSION},"must_cancel_local":false}"""
+        val versionApi = AlarmDeviceSyncApiImpl(
+            FakeEdgeFunctionTransport { AppResult.Success(EdgeFunctionHttpResponse(200, confirmVersionBody)) },
+            edgeJson,
+        )
+        val maxOk = versionApi.confirmScheduled(alarmId, deviceId)
+        assertTrue(maxOk is AppResult.Success && maxOk.data.stateVersion == RemoteApiValidators.MAX_SAFE_STATE_VERSION)
+        confirmVersionBody = """{"outcome":"scheduled","status":"scheduled","state_version":${RemoteApiValidators.MAX_SAFE_STATE_VERSION + 1L},"must_cancel_local":false}"""
+        assertTrue(versionApi.confirmScheduled(alarmId, deviceId) is AppResult.Failure)
+
         // confirm_wakeup requires confirmed_at and rejects wasAutoSilenced=true
         val missingConfirm = api.reportLifecycle(
             ReportLifecycleRequestDto(

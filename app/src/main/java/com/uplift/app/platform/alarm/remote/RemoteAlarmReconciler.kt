@@ -308,10 +308,13 @@ class RemoteAlarmReconciler @Inject constructor(
         }
         val alarmId = dto.alarmId.trim().lowercase()
         val local = localAlarmDao.getAlarm(alarmId)?.toDomain()
-        val incomingVersion = dto.stateVersion.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        val incomingVersion = dto.stateVersion
+        if (!RemoteApiValidators.isValidStateVersion(incomingVersion)) {
+            return@withAlarmLock ApplyAlarmResult()
+        }
 
-        // Monotonic stateVersion guard (allow initial hydration when local == null or version == 0).
-        if (local != null && local.remoteStateVersion > 0 && incomingVersion < local.remoteStateVersion) {
+        // Monotonic stateVersion guard (allow initial hydration when local == null or version == 0L).
+        if (local != null && local.remoteStateVersion > 0L && incomingVersion < local.remoteStateVersion) {
             return@withAlarmLock ApplyAlarmResult()
         }
 
@@ -788,9 +791,14 @@ class RemoteAlarmReconciler @Inject constructor(
         }
         val alarmId = dto.alarmId.trim().lowercase()
         val local = localAlarmDao.getAlarm(alarmId)?.toDomain() ?: return@withAlarmLock ApplyAlarmResult()
-        val incomingVersion = dto.stateVersion.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-        if (dto.resolution != "not_found" && local.remoteStateVersion > 0 && incomingVersion < local.remoteStateVersion) {
-            return@withAlarmLock ApplyAlarmResult()
+        val incomingVersion = dto.stateVersion
+        if (dto.resolution != "not_found") {
+            if (!RemoteApiValidators.isValidStateVersion(incomingVersion)) {
+                return@withAlarmLock ApplyAlarmResult()
+            }
+            if (local.remoteStateVersion > 0L && incomingVersion < local.remoteStateVersion) {
+                return@withAlarmLock ApplyAlarmResult()
+            }
         }
 
         val evidence = highestEvidence(alarmId)
@@ -830,7 +838,7 @@ class RemoteAlarmReconciler @Inject constructor(
                                 serverStatus = dto.status ?: local.serverStatus,
                                 syncStatus = AlarmSyncStatus.SYNCED,
                                 requiresReconcileBeforeRing = true,
-                                remoteStateVersion = if (incomingVersion > 0) incomingVersion else local.remoteStateVersion,
+                                remoteStateVersion = if (incomingVersion > 0L) incomingVersion else local.remoteStateVersion,
                                 lastReconciledAtEpochMs = serverNowMs,
                                 updatedAtEpochMs = nowMs,
                             ),
@@ -1140,7 +1148,7 @@ class RemoteAlarmReconciler @Inject constructor(
             createdAtEpochMs = existing?.createdAtEpochMs ?: nowMs,
             updatedAtEpochMs = nowMs,
             requestedByUserId = dto.requestedByUserId,
-            remoteStateVersion = dto.stateVersion.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+            remoteStateVersion = dto.stateVersion,
             serverStatus = dto.status,
             migrationState = dto.migrationState,
             scheduledDeviceId = existing?.scheduledDeviceId,

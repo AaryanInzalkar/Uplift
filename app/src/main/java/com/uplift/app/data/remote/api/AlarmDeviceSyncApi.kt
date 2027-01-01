@@ -118,7 +118,7 @@ class AlarmDeviceSyncApiImpl @Inject constructor(
                     activeIds.size == activeIds.toSet().size &&
                     dto.activeAlarms.all { item ->
                         RemoteApiValidators.isValidUuid(item.alarmId) &&
-                            item.stateVersion >= 1L &&
+                            RemoteApiValidators.isValidStateVersion(item.stateVersion) &&
                             item.status in ACTIVE_ALARM_STATUSES &&
                             item.migrationState in VALID_MIGRATION_STATES &&
                             item.confirmationMethod in VALID_CONFIRMATION_METHODS &&
@@ -137,11 +137,11 @@ class AlarmDeviceSyncApiImpl @Inject constructor(
                                         item.status == null &&
                                         item.migrationState == null
                                 "active", "reassigned_to_other_device" ->
-                                    item.stateVersion >= 1L &&
+                                    RemoteApiValidators.isValidStateVersion(item.stateVersion) &&
                                         item.status in ACTIVE_ALARM_STATUSES &&
                                         (item.migrationState == null || item.migrationState in VALID_MIGRATION_STATES)
                                 "terminal" ->
-                                    item.stateVersion >= 1L &&
+                                    RemoteApiValidators.isValidStateVersion(item.stateVersion) &&
                                         item.status in TERMINAL_RESOLUTION_STATUSES &&
                                         (item.migrationState == null || item.migrationState in VALID_MIGRATION_STATES)
                                 else -> false
@@ -171,7 +171,7 @@ class AlarmDeviceSyncApiImpl @Inject constructor(
         return when (val res = transport.postJson(FUNCTION_NAME, encoded)) {
             is AppResult.Failure -> res
             is AppResult.Success -> decodeEdgeResponse<ConfirmScheduledResponseDto>(json, res.data.body) { dto ->
-                dto.outcome in VALID_CONFIRM_OUTCOMES && dto.stateVersion >= 1L
+                dto.outcome in VALID_CONFIRM_OUTCOMES && RemoteApiValidators.isValidStateVersion(dto.stateVersion)
             }
         }
     }
@@ -195,7 +195,7 @@ class AlarmDeviceSyncApiImpl @Inject constructor(
         return when (val res = transport.postJson(FUNCTION_NAME, encoded)) {
             is AppResult.Failure -> res
             is AppResult.Success -> decodeEdgeResponse<ReportSchedulingFailedResponseDto>(json, res.data.body) { dto ->
-                dto.stateVersion >= 1L
+                RemoteApiValidators.isValidStateVersion(dto.stateVersion)
             }
         }
     }
@@ -217,7 +217,7 @@ class AlarmDeviceSyncApiImpl @Inject constructor(
         return when (val res = transport.postJson(FUNCTION_NAME, encoded)) {
             is AppResult.Failure -> res
             is AppResult.Success -> decodeEdgeResponse<ConfirmCancelledResponseDto>(json, res.data.body) { dto ->
-                RemoteApiValidators.isValidUuid(dto.alarmId) && dto.stateVersion >= 1L
+                RemoteApiValidators.isValidUuid(dto.alarmId) && RemoteApiValidators.isValidStateVersion(dto.stateVersion)
             }
         }
     }
@@ -262,7 +262,7 @@ class AlarmDeviceSyncApiImpl @Inject constructor(
         return when (val res = transport.postJson(FUNCTION_NAME, encoded)) {
             is AppResult.Failure -> res
             is AppResult.Success -> decodeEdgeResponse<ReportLifecycleResponseDto>(json, res.data.body) { dto ->
-                RemoteApiValidators.isValidUuid(dto.alarmId) && dto.stateVersion >= 1L
+                RemoteApiValidators.isValidUuid(dto.alarmId) && RemoteApiValidators.isValidStateVersion(dto.stateVersion)
             }
         }
     }
@@ -289,7 +289,7 @@ class AlarmDeviceSyncApiImpl @Inject constructor(
         return when (val res = transport.postJson(FUNCTION_NAME, encoded)) {
             is AppResult.Failure -> res
             is AppResult.Success -> decodeEdgeResponse<ReportMissedResponseDto>(json, res.data.body) { dto ->
-                RemoteApiValidators.isValidUuid(dto.alarmId) && dto.stateVersion >= 1L
+                RemoteApiValidators.isValidUuid(dto.alarmId) && RemoteApiValidators.isValidStateVersion(dto.stateVersion)
             }
         }
     }
@@ -329,7 +329,7 @@ class AlarmDeviceSyncApiImpl @Inject constructor(
         return when (val res = transport.postJson(FUNCTION_NAME, encoded)) {
             is AppResult.Failure -> res
             is AppResult.Success -> decodeEdgeResponse<ConfirmMigrationReleaseResponseDto>(json, res.data.body) { dto ->
-                RemoteApiValidators.isValidUuid(dto.alarmId) && dto.stateVersion >= 1L
+                RemoteApiValidators.isValidUuid(dto.alarmId) && RemoteApiValidators.isValidStateVersion(dto.stateVersion)
             }
         }
     }

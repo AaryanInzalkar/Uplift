@@ -17,6 +17,7 @@ import com.uplift.app.data.local.db.entity.RemoteAlarmOutboxEntity
 import com.uplift.app.data.local.db.entity.RemoteOutboxActionType
 import com.uplift.app.data.local.db.entity.RemoteOutboxStatus
 import com.uplift.app.data.remote.api.AlarmDeviceSyncApi
+import com.uplift.app.data.remote.api.RemoteApiValidators
 import com.uplift.app.data.remote.dto.KnownAlarmResolutionDto
 import com.uplift.app.data.remote.dto.ReconcileActiveAlarmDto
 import com.uplift.app.data.remote.dto.ReconcilePendingResponseDto
@@ -285,7 +286,7 @@ class RemoteAlarmReconcilerTest {
         id: String = alarmId,
         serverStatus: String = "scheduled",
         syncStatus: AlarmSyncStatus = AlarmSyncStatus.SYNCED,
-        version: Int = 2,
+        version: Long = 2L,
         primaryTriggeredAt: Long? = null,
         evidence: AlarmTriggerEvidence? = null,
         instanceState: AlarmInstanceState = AlarmInstanceState.RINGING,
@@ -524,7 +525,7 @@ class RemoteAlarmReconcilerTest {
         )
         hStale.reconciler.reconcileForCurrentUser()
         assertEquals("scheduled", hStale.alarms[alarmId]?.serverStatus)
-        assertEquals(5, hStale.alarms[alarmId]?.remoteStateVersion)
+        assertEquals(5L, hStale.alarms[alarmId]?.remoteStateVersion)
 
         // expired(unconfirmed_past_scheduled_time) with NONE evidence post-grace enqueues REPORT_MISSED
         val pastScheduled = serverNow.minusSeconds(20 * 60)
@@ -559,7 +560,7 @@ class RemoteAlarmReconcilerTest {
         val outcome = h.reconciler.reconcileForCurrentUser()
         assertEquals(RemoteReconcileOutcome.SkippedUnauthenticated, outcome)
         assertEquals("scheduled", h.alarms[alarmId]?.serverStatus)
-        assertEquals(2, h.alarms[alarmId]?.remoteStateVersion)
+        assertEquals(2L, h.alarms[alarmId]?.remoteStateVersion)
         verify(exactly = 0) { h.scheduler.cancelAllForAlarm(any()) }
     }
 
@@ -767,7 +768,7 @@ class RemoteAlarmReconcilerTest {
             )
             h.reconciler.reconcileForCurrentUser()
             assertEquals("Duplicate instance created for $ev", 1, h.instances.size)
-            assertEquals(3, h.alarms[alarmId]?.remoteStateVersion)
+            assertEquals(3L, h.alarms[alarmId]?.remoteStateVersion)
             verify(exactly = 0) { h.presenter.tryStartRemoteForegroundService(any()) }
         }
     }
@@ -1128,5 +1129,50 @@ class RemoteAlarmReconcilerTest {
         val outcome = reconcileJob.await()
         assertEquals(RemoteReconcileOutcome.Success(processedCount = 0, enqueuedOutboxCount = 0), outcome)
         coVerify(exactly = 1) { h.fcmDedupDao.pruneExpired(serverNow.toEpochMilli()) }
+    }
+
+    @Test
+    fun reconcile_preservesMonotonicOrderingAboveIntMaxValueWithoutClamping() = runTest {
+        val v1 = 2_147_483_648L // Int.MAX_VALUE + 1
+        val v2 = 2_147_483_649L
+        val vMax = RemoteApiValidators.MAX_SAFE_STATE_VERSION
+        val h = FakeHarness(userA, deviceId, serverNow, clock, config, edgeJson)
+        seedRemoteAlarm(h, serverStatus = "scheduled", version = v1)
+
+        // Newer version v2 (> v1, both > Int.MAX_VALUE) MUST apply (not collapse to Int.MAX_VALUE).
+        coEvery { h.api.reconcilePending(deviceId, listOf(alarmId)) } returns AppResult.Success(
+            ReconcilePendingResponseDto(
+                true, serverNow.toString(), deviceId, true,
+                listOf(activeDto("cancel_requested", version = v2)),
+                emptyList(),
+            ),
+        )
+        h.reconciler.reconcileForCurrentUser()
+        assertEquals("cancel_requested", h.alarms[alarmId]?.serverStatus)
+        assertEquals(v2, h.alarms[alarmId]?.remoteStateVersion)
+
+        // Stale version v1 (< v2, both > Int.MAX_VALUE) MUST be ignored as stale.
+        coEvery { h.api.reconcilePending(deviceId, listOf(alarmId)) } returns AppResult.Success(
+            ReconcilePendingResponseDto(
+                true, serverNow.toString(), deviceId, true,
+                emptyList(),
+                listOf(KnownAlarmResolutionDto(alarmId, "terminal", v1, "cancelled", assignedToThisDevice = false)),
+            ),
+        )
+        h.reconciler.reconcileForCurrentUser()
+        assertEquals("cancel_requested", h.alarms[alarmId]?.serverStatus)
+        assertEquals(v2, h.alarms[alarmId]?.remoteStateVersion)
+
+        // Maximum backend-safe integer (2^53 - 1) MUST apply losslessly.
+        coEvery { h.api.reconcilePending(deviceId, listOf(alarmId)) } returns AppResult.Success(
+            ReconcilePendingResponseDto(
+                true, serverNow.toString(), deviceId, true,
+                emptyList(),
+                listOf(KnownAlarmResolutionDto(alarmId, "terminal", vMax, "cancelled", assignedToThisDevice = false)),
+            ),
+        )
+        h.reconciler.reconcileForCurrentUser()
+        assertEquals(AlarmStatus.CANCELLED.name, h.alarms[alarmId]?.status)
+        assertEquals(vMax, h.alarms[alarmId]?.remoteStateVersion)
     }
 }

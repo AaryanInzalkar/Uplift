@@ -32,7 +32,7 @@ data class FcmDeliveryDedupEntity(
     @ColumnInfo(name = "message_type")
     val messageType: String,
     @ColumnInfo(name = "state_version")
-    val stateVersion: Int,
+    val stateVersion: Long,
     @ColumnInfo(name = "received_at_epoch_ms")
     val receivedAtEpochMs: Long,
     @ColumnInfo(name = "expires_at_epoch_ms")

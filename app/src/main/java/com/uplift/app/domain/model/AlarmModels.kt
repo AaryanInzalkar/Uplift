@@ -163,7 +163,7 @@ data class LocalAlarm(
     val createdAtEpochMs: Long,
     val updatedAtEpochMs: Long,
     val requestedByUserId: String? = null,
-    val remoteStateVersion: Int = 0,
+    val remoteStateVersion: Long = 0L,
     val serverStatus: String? = null,
     val migrationState: String = "none",
     val scheduledDeviceId: String? = null,

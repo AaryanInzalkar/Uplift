@@ -266,7 +266,7 @@ class RemoteAlarmOutboxProcessorTest {
                     syncStatus = syncStatus,
                     createdAtEpochMs = baseNow.toEpochMilli() - 60_000L,
                     updatedAtEpochMs = baseNow.toEpochMilli() - 60_000L,
-                    remoteStateVersion = 1,
+                    remoteStateVersion = 1L,
                     serverStatus = serverStatus,
                     scheduledDeviceId = deviceId,
                     requiresReconcileBeforeRing = requiresReconcile,
@@ -848,5 +848,34 @@ class RemoteAlarmOutboxProcessorTest {
         val summary = flushJob.await()
         assertEquals(1, summary.succeeded)
         coVerify(exactly = 1) { h.outboxDao.resetAllInFlightToPending(userA, baseNow.toEpochMilli()) }
+    }
+
+    @Test
+    fun outboxProcessor_preservesLargeLongStateVersionsAboveIntMaxWithoutClamping() = runTest {
+        val h = Harness()
+        val v1 = 2_147_483_648L // Int.MAX_VALUE + 1
+        val v2 = 2_147_483_649L
+        h.seedAlarm(serverStatus = "pending_device")
+        h.alarms[alarmId] = h.alarms[alarmId]!!.copy(remoteStateVersion = v1)
+        val confirmItem = builder.confirmScheduled(userA, alarmId, deviceId, v1, baseNow.toEpochMilli())
+        h.outbox[confirmItem.id] = confirmItem
+        coEvery { h.api.confirmScheduled(alarmId, deviceId) } returns AppResult.Success(
+            ConfirmScheduledResponseDto("scheduled", "scheduled", v2, mustCancelLocal = false),
+        )
+
+        val summary = h.processor.flushDueItems()
+        assertEquals(1, summary.succeeded)
+        assertEquals(v2, h.alarms[alarmId]?.remoteStateVersion)
+
+        // Confirm cancellation with a still-larger safe Long version preserves exact value.
+        val vMax = 9_007_199_254_740_991L
+        val cancelItem = builder.confirmCancelled(userA, alarmId, deviceId, v2, baseNow.toEpochMilli())
+        h.outbox[cancelItem.id] = cancelItem
+        coEvery { h.api.confirmCancelled(alarmId, deviceId) } returns AppResult.Success(
+            ConfirmCancelledResponseDto(alarmId, "cancelled", vMax, replayed = true),
+        )
+        val cancelSummary = h.processor.flushDueItems()
+        assertEquals(1, cancelSummary.succeeded)
+        assertEquals(vMax, h.alarms[alarmId]?.remoteStateVersion)
     }
 }

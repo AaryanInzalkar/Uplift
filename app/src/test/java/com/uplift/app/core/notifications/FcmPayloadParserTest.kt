@@ -127,7 +127,7 @@ class FcmPayloadParserTest {
         assertEquals(alarmId, schedPayload.alarmId)
         assertEquals(deliveryId, schedPayload.deliveryId)
         assertEquals(recipientId, schedPayload.recipientUserId)
-        assertEquals(1, schedPayload.stateVersion)
+        assertEquals(1L, schedPayload.stateVersion)
         assertEquals(scheduledAt, schedPayload.scheduledAtIso)
         assertEquals(requestExpiresAt, schedPayload.requestExpiresAtIso)
 
@@ -145,7 +145,22 @@ class FcmPayloadParserTest {
         assertTrue(status is FcmParseResult.Valid)
         val statusPayload = (status as FcmParseResult.Valid).payload as FcmAlarmPayload.StatusUpdated
         assertEquals(senderId, statusPayload.recipientUserId)
-        assertEquals(5, statusPayload.stateVersion)
+        assertEquals(5L, statusPayload.stateVersion)
+
+        // Distinct values above Int.MAX_VALUE and at backend JS Number.MAX_SAFE_INTEGER remain exact.
+        val aboveIntMax1 = FcmPayloadParser.parse(baseCancelMap(mapOf("state_version" to "2147483648")))
+        val aboveIntMax2 = FcmPayloadParser.parse(baseCancelMap(mapOf("state_version" to "2147483649")))
+        assertTrue(aboveIntMax1 is FcmParseResult.Valid)
+        assertTrue(aboveIntMax2 is FcmParseResult.Valid)
+        val v1 = (aboveIntMax1 as FcmParseResult.Valid).payload.stateVersion
+        val v2 = (aboveIntMax2 as FcmParseResult.Valid).payload.stateVersion
+        assertEquals(2_147_483_648L, v1)
+        assertEquals(2_147_483_649L, v2)
+        assertTrue(v2 > v1)
+
+        val maxSafe = FcmPayloadParser.parse(baseCancelMap(mapOf("state_version" to "9007199254740991")))
+        assertTrue(maxSafe is FcmParseResult.Valid)
+        assertEquals(FcmPayloadParser.MAX_SAFE_STATE_VERSION, (maxSafe as FcmParseResult.Valid).payload.stateVersion)
     }
 
     @Test
@@ -194,8 +209,8 @@ class FcmPayloadParserTest {
             FcmPayloadParser.parse(baseCancelMap(mapOf("dedup_key" to "a".repeat(201)))),
         )
 
-        // Invalid state_version values
-        for (badVer in listOf("0", "-1", "01", "abc", "9999999999999999999")) {
+        // Invalid state_version values (zero, negative, leading zero, malformed, > MAX_SAFE_INTEGER, overflow)
+        for (badVer in listOf("0", "-1", "01", "abc", "9007199254740992", "9223372036854775807", "9999999999999999999")) {
             assertEquals(
                 "Expected state_version '$badVer' rejected",
                 FcmParseResult.Rejected("invalid_state_version"),

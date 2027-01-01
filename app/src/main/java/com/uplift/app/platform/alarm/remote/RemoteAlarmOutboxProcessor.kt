@@ -492,7 +492,7 @@ class RemoteAlarmOutboxProcessor @Inject constructor(
                                         alarm.copy(
                                             remoteStateVersion = maxOf(
                                                 alarm.remoteStateVersion,
-                                                dto.stateVersion.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                                                dto.stateVersion,
                                             ),
                                             syncStatus = AlarmSyncStatus.PENDING_SYNC,
                                             requiresReconcileBeforeRing = true,
@@ -519,7 +519,7 @@ class RemoteAlarmOutboxProcessor @Inject constructor(
                                             cancelReason = dto.reason,
                                             remoteStateVersion = maxOf(
                                                 alarm.remoteStateVersion,
-                                                dto.stateVersion.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                                                dto.stateVersion,
                                             ),
                                             requiresReconcileBeforeRing = true,
                                             updatedAtEpochMs = nowMs,
@@ -560,7 +560,7 @@ class RemoteAlarmOutboxProcessor @Inject constructor(
                                             serverStatus = dto.status,
                                             remoteStateVersion = maxOf(
                                                 alarm.remoteStateVersion,
-                                                dto.stateVersion.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                                                dto.stateVersion,
                                             ),
                                             requiresReconcileBeforeRing = true,
                                             updatedAtEpochMs = nowMs,
@@ -590,7 +590,7 @@ class RemoteAlarmOutboxProcessor @Inject constructor(
                                     requiresReconcileBeforeRing = false,
                                     remoteStateVersion = maxOf(
                                         alarm.remoteStateVersion,
-                                        dto.stateVersion.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                                        dto.stateVersion,
                                     ),
                                     updatedAtEpochMs = nowMs,
                                 ),
@@ -637,7 +637,7 @@ class RemoteAlarmOutboxProcessor @Inject constructor(
                                     migrationState = dto.migrationState ?: alarm.migrationState,
                                     remoteStateVersion = maxOf(
                                         alarm.remoteStateVersion,
-                                        dto.stateVersion.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                                        dto.stateVersion,
                                     ),
                                     requiresReconcileBeforeRing = true,
                                     updatedAtEpochMs = nowMs,
@@ -663,7 +663,7 @@ class RemoteAlarmOutboxProcessor @Inject constructor(
                                     requiresReconcileBeforeRing = true,
                                     remoteStateVersion = maxOf(
                                         alarm.remoteStateVersion,
-                                        dto.stateVersion.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                                        dto.stateVersion,
                                     ),
                                     updatedAtEpochMs = nowMs,
                                 ),
@@ -691,7 +691,7 @@ class RemoteAlarmOutboxProcessor @Inject constructor(
                                     serverStatus = dto.status,
                                     remoteStateVersion = maxOf(
                                         alarm.remoteStateVersion,
-                                        dto.stateVersion.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                                        dto.stateVersion,
                                     ),
                                     updatedAtEpochMs = nowMs,
                                 ),
@@ -728,7 +728,7 @@ class RemoteAlarmOutboxProcessor @Inject constructor(
                                     requiresReconcileBeforeRing = false,
                                     remoteStateVersion = maxOf(
                                         alarm.remoteStateVersion,
-                                        dto.stateVersion.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                                        dto.stateVersion,
                                     ),
                                     updatedAtEpochMs = nowMs,
                                 ),

@@ -70,7 +70,7 @@ sealed interface FcmAlarmPayload {
     val alarmId: String
     val deliveryId: String
     val dedupKey: String
-    val stateVersion: Int
+    val stateVersion: Long
     val recipientUserId: String
     val sentAtIso: String
 
@@ -78,7 +78,7 @@ sealed interface FcmAlarmPayload {
         override val alarmId: String,
         override val deliveryId: String,
         override val dedupKey: String,
-        override val stateVersion: Int,
+        override val stateVersion: Long,
         override val recipientUserId: String,
         override val sentAtIso: String,
         val scheduledAtIso: String,
@@ -91,7 +91,7 @@ sealed interface FcmAlarmPayload {
         override val alarmId: String,
         override val deliveryId: String,
         override val dedupKey: String,
-        override val stateVersion: Int,
+        override val stateVersion: Long,
         override val recipientUserId: String,
         override val sentAtIso: String,
     ) : FcmAlarmPayload {
@@ -102,7 +102,7 @@ sealed interface FcmAlarmPayload {
         override val alarmId: String,
         override val deliveryId: String,
         override val dedupKey: String,
-        override val stateVersion: Int,
+        override val stateVersion: Long,
         override val recipientUserId: String,
         override val sentAtIso: String,
     ) : FcmAlarmPayload {
@@ -113,7 +113,7 @@ sealed interface FcmAlarmPayload {
         override val alarmId: String,
         override val deliveryId: String,
         override val dedupKey: String,
-        override val stateVersion: Int,
+        override val stateVersion: Long,
         override val recipientUserId: String,
         override val sentAtIso: String,
     ) : FcmAlarmPayload {
@@ -140,6 +140,7 @@ object FcmPayloadParser {
     const val MAX_DATA_PAYLOAD_UTF8_BYTES = 4096
     const val MIN_DEDUP_KEY_LENGTH = 8
     const val MAX_DEDUP_KEY_LENGTH = 200
+    const val MAX_SAFE_STATE_VERSION: Long = RemoteApiValidators.MAX_SAFE_STATE_VERSION
 
     private val POSITIVE_INT_REGEX = Regex("^[1-9][0-9]*$")
 
@@ -274,7 +275,8 @@ object FcmPayloadParser {
         if (!POSITIVE_INT_REGEX.matches(stateVersionStr)) {
             return FcmParseResult.Rejected("invalid_state_version")
         }
-        val stateVersion = stateVersionStr.toIntOrNull()
+        val stateVersion = stateVersionStr.toLongOrNull()
+            ?.takeIf { RemoteApiValidators.isValidStateVersion(it) }
             ?: return FcmParseResult.Rejected("invalid_state_version")
 
         if (!RemoteApiValidators.isValidIsoTimestamp(rawSentAt)) {

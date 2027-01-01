@@ -935,7 +935,7 @@ class RemoteAlarmLifecycleDelegate @Inject constructor(
                                         ownerUserId = fresh.ownerUserId,
                                         alarmId = fresh.id,
                                         deviceId = deviceId,
-                                        stateVersion = fresh.remoteStateVersion.toLong().coerceAtLeast(1L),
+                                        stateVersion = fresh.remoteStateVersion.coerceAtLeast(1L),
                                         reason = SchedulingFailureReasonWire.EXACT_ALARM_DENIED,
                                         nowEpochMs = nowMs,
                                     )

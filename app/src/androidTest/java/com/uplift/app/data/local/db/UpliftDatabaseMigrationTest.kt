@@ -797,7 +797,7 @@ class UpliftDatabaseMigrationTest {
                 val alarm = roomDb.localAlarmDao().getAlarm("al-m1")
                 assertEquals("M1 Personal", alarm?.label)
                 assertEquals("none", alarm?.migrationState)
-                assertEquals(0, alarm?.remoteStateVersion)
+                assertEquals(0L, alarm?.remoteStateVersion)
                 assertEquals(false, alarm?.requiresReconcileBeforeRing)
 
                 val instance = roomDb.localAlarmDao().getInstance("inst-m1")

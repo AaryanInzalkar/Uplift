@@ -76,7 +76,7 @@ data class LocalAlarmEntity(
     @ColumnInfo(name = "requested_by_user_id")
     val requestedByUserId: String? = null,
     @ColumnInfo(name = "remote_state_version", defaultValue = "0")
-    val remoteStateVersion: Int = 0,
+    val remoteStateVersion: Long = 0L,
     @ColumnInfo(name = "server_status")
     val serverStatus: String? = null,
     @ColumnInfo(name = "migration_state", defaultValue = "'none'")
